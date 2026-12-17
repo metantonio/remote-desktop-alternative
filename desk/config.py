@@ -16,6 +16,7 @@ class Config:
         self.reconnect_delay = float(kw.get("reconnect_delay", "2.0"))
         self.name = kw.get("name", os.getenv("DESK_NAME", "desk"))
         self.password = str(kw.get("password", os.getenv("DESK_PASSWORD", "")))
+        self.max_failed_attempts = int(kw.get("max_failed_attempts", os.getenv("DESK_MAX_FAILED_ATTEMPTS", "10")))
 
     def to_hello(self, role: str, screen_w: int, screen_h: int) -> dict:
         data = {

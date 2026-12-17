@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import random
+import secrets
 import socket
+import string
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox
 
@@ -81,6 +83,23 @@ def _save_recent(items: list[str]) -> None:
         pass
 
 
+def _generate_strong_password(length: int = 12) -> str:
+    """Generate a random password with uppercase, lowercase, digits, and symbols."""
+    upper = string.ascii_uppercase
+    lower = string.ascii_lowercase
+    digits = string.digits
+    symbols = "!@#$%&*-_"
+    all_chars = upper + lower + digits + symbols
+    chars = [
+        secrets.choice(upper),
+        secrets.choice(lower),
+        secrets.choice(digits),
+        secrets.choice(symbols),
+    ] + [secrets.choice(all_chars) for _ in range(max(0, length - 4))]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
 def _format_uptime(seconds: float) -> str:
     total = max(0, int(seconds))
     h, rem = divmod(total, 3600)
@@ -109,7 +128,9 @@ class DeskLauncherApp:
         self.server_started_at: float = 0.0
         self._poll_job: str | None = None
         self._last_clients_sig: list[tuple] = []
+        self._last_blocked_sig: list[tuple] = []
         self._last_discovered_sig: list[tuple] = []
+        self._host_panel_mode: str = "Active Sessions"
 
         self.local_ips: list[str] = get_local_ips() or ["127.0.0.1"]
         self.selected_ip: str = self.local_ips[0]
@@ -416,7 +437,7 @@ class DeskLauncherApp:
 
         self.host_pass_entry = ctk.CTkEntry(
             sec_row,
-            placeholder_text="Optional password or 6-digit PIN (blank = open access)",
+            placeholder_text="Optional password (letters, numbers & symbols; blank = open)",
             height=38,
             corner_radius=9,
             font=self.f_mono,
@@ -445,15 +466,15 @@ class DeskLauncherApp:
 
         self.btn_gen_pin = ctk.CTkButton(
             sec_row,
-            text="Generate PIN",
-            width=106,
+            text="Generate Password",
+            width=136,
             height=38,
             corner_radius=9,
             font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
             fg_color=BG_ELEVATED,
             hover_color=BORDER_STRONG,
             text_color=TEXT_PRIMARY,
-            command=self._generate_pin,
+            command=self._generate_password,
         )
         self.btn_gen_pin.pack(side="left")
 
@@ -470,8 +491,8 @@ class DeskLauncherApp:
 
         self.btn_copy_pin = ctk.CTkButton(
             sec_foot,
-            text="Copy PIN",
-            width=82,
+            text="Copy Password",
+            width=106,
             height=26,
             corner_radius=7,
             font=self.f_caption,
@@ -480,7 +501,7 @@ class DeskLauncherApp:
             border_width=1,
             border_color=BORDER_SUBTLE,
             text_color=TEXT_PRIMARY,
-            command=self._copy_pin,
+            command=self._copy_password,
         )
 
         # Card 3: Stream Settings
@@ -565,28 +586,80 @@ class DeskLauncherApp:
         self.qual_slider.set(80)
         self.qual_slider.pack(fill="x", pady=(6, 0))
 
-        # Card 4: Connected Clients
-        clients_card = self._make_card(parent, "Active Sessions")
-        clients_card.pack(fill="both", expand=True, pady=(0, 12))
+        # Card 4: Active Sessions & Blocked IPs
+        sessions_card = ctk.CTkFrame(
+            parent,
+            fg_color=BG_CARD,
+            corner_radius=14,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+        )
+        sessions_card.pack(fill="both", expand=True, pady=(0, 12))
+
+        sess_hdr = ctk.CTkFrame(sessions_card, fg_color="transparent")
+        sess_hdr.pack(fill="x", padx=14, pady=(10, 8))
+
+        self.host_panel_switch = ctk.CTkSegmentedButton(
+            sess_hdr,
+            values=["Active Sessions", "Blocked IPs"],
+            command=self._on_host_panel_change,
+            height=30,
+            corner_radius=8,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=BG_SURFACE,
+            selected_color=ACCENT_BLUE,
+            selected_hover_color=ACCENT_BLUE_HOVER,
+            unselected_color=BG_SURFACE,
+            unselected_hover_color=BG_ELEVATED,
+            text_color=TEXT_PRIMARY,
+        )
+        self.host_panel_switch.set("Active Sessions")
+        self.host_panel_switch.pack(side="left")
+
+        self.blocked_badge_lbl = ctk.CTkLabel(
+            sess_hdr,
+            text="",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=10, weight="bold"),
+            text_color=ACCENT_RED,
+        )
+        self.blocked_badge_lbl.pack(side="right", padx=(8, 0))
 
         self.clients_count_lbl = ctk.CTkLabel(
-            clients_card.winfo_children()[0],
+            sess_hdr,
             text="0 connected",
             font=self.f_caption,
             text_color=TEXT_MUTED,
         )
         self.clients_count_lbl.pack(side="right")
 
+        self.panel_stack = ctk.CTkFrame(sessions_card, fg_color="transparent")
+        self.panel_stack.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self.panel_stack.grid_rowconfigure(0, weight=1)
+        self.panel_stack.grid_columnconfigure(0, weight=1)
+
         self.clients_list = ctk.CTkScrollableFrame(
-            clients_card,
+            self.panel_stack,
             fg_color=BG_SURFACE,
             corner_radius=10,
             height=96,
             scrollbar_button_color=BG_ELEVATED,
             scrollbar_button_hover_color=BORDER_STRONG,
         )
-        self.clients_list.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self.clients_list.grid(row=0, column=0, sticky="nsew")
+
+        self.blocked_list = ctk.CTkScrollableFrame(
+            self.panel_stack,
+            fg_color=BG_SURFACE,
+            corner_radius=10,
+            height=96,
+            scrollbar_button_color=BG_ELEVATED,
+            scrollbar_button_hover_color=BORDER_STRONG,
+        )
+        self.blocked_list.grid(row=0, column=0, sticky="nsew")
+
+        self.clients_list.tkraise()
         self._render_connected_clients([])
+        self._render_blocked_ips([])
 
         # Primary Host Action Button
         self.btn_server_toggle = ctk.CTkButton(
@@ -635,7 +708,7 @@ class DeskLauncherApp:
 
         ctk.CTkLabel(
             form,
-            text="Password / PIN (if protected)",
+            text="Password (if protected)",
             font=self.f_small,
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w", pady=(0, 4))
@@ -757,23 +830,23 @@ class DeskLauncherApp:
         self.client_pass_entry.configure(show="" if self.client_show_pass else "•")
         self.btn_client_eye.configure(text="Hide" if self.client_show_pass else "Show")
 
-    def _generate_pin(self) -> None:
+    def _generate_password(self) -> None:
         if self.server_running:
             return
-        pin = f"{random.randint(100000, 999999)}"
+        pwd = _generate_strong_password(12)
         self.host_pass_entry.delete(0, "end")
-        self.host_pass_entry.insert(0, pin)
+        self.host_pass_entry.insert(0, pwd)
         self.host_show_pass = True
         self.host_pass_entry.configure(show="")
         self.btn_host_eye.configure(text="Hide")
         self._update_security_badge()
-        self._set_status(f"Generated 6-digit PIN: {pin}")
+        self._set_status("Generated strong 12-character password.")
 
     def _update_security_badge(self) -> None:
         pw = self.host_pass_entry.get().strip()
         if pw:
             self.lbl_sec_badge.configure(
-                text=f"● Protected — password/PIN required ({len(pw)} chars)",
+                text=f"● Protected — blocks IPs after 10 failed attempts ({len(pw)} chars)",
                 text_color=ACCENT_GREEN,
             )
             self.btn_copy_pin.pack(side="right")
@@ -791,14 +864,23 @@ class DeskLauncherApp:
         self._set_status(f"Copied '{val}' to clipboard.")
         self._flash_button(self.btn_copy_addr, "✓ Copied!", "Copy Address")
 
-    def _copy_pin(self) -> None:
+    def _copy_password(self) -> None:
         val = self.host_pass_entry.get().strip()
         if not val:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(val)
-        self._set_status("Copied password/PIN to clipboard.")
-        self._flash_button(self.btn_copy_pin, "✓ Copied", "Copy PIN", base_bg=BG_SURFACE)
+        self._set_status("Copied password to clipboard.")
+        self._flash_button(
+            self.btn_copy_pin, "✓ Copied", "Copy Password", base_bg=BG_SURFACE
+        )
+
+    def _on_host_panel_change(self, value: str) -> None:
+        self._host_panel_mode = value
+        if value == "Blocked IPs":
+            self.blocked_list.tkraise()
+        else:
+            self.clients_list.tkraise()
 
     def _flash_button(
         self,
@@ -872,6 +954,7 @@ class DeskLauncherApp:
         self.server_running = True
         self.server_started_at = time.time()
         self._last_clients_sig = []
+        self._last_blocked_sig = []
 
         self._set_host_inputs_state("disabled")
         self.btn_server_toggle.configure(
@@ -881,6 +964,7 @@ class DeskLauncherApp:
         )
         self._update_header_pill()
         self._render_connected_clients([])
+        self._render_blocked_ips([])
 
         sec_msg = "Password Protected" if password else "Open Access"
         self._set_status(
@@ -925,6 +1009,7 @@ class DeskLauncherApp:
         self.server_running = False
         self.server = None
         self._last_clients_sig = []
+        self._last_blocked_sig = []
 
         self._set_host_inputs_state("normal")
         self.btn_server_toggle.configure(
@@ -934,6 +1019,7 @@ class DeskLauncherApp:
         )
         self._update_header_pill()
         self._render_connected_clients([])
+        self._render_blocked_ips([])
         self._set_status("Sharing stopped. Ready.")
 
     def _kick_client(self, conn_id: str) -> None:
@@ -956,6 +1042,118 @@ class DeskLauncherApp:
         if sig != self._last_clients_sig:
             self._last_clients_sig = sig
             self._render_connected_clients(clients)
+
+        blocked = self.server.get_blocked_ips()
+        b_sig = [(b["ip"], b["attempts"]) for b in blocked]
+        if b_sig != self._last_blocked_sig:
+            prev_ips = {x[0] for x in self._last_blocked_sig}
+            new_ips = [b["ip"] for b in blocked if b["ip"] not in prev_ips]
+            self._last_blocked_sig = b_sig
+            self._render_blocked_ips(blocked)
+            if new_ips:
+                self._set_status(
+                    f"Blocked IP {', '.join(new_ips)} after 10 consecutive failed password attempts."
+                )
+
+    def _unblock_ip(self, ip: str) -> None:
+        if not self.server:
+            return
+        if self.server.unblock_ip(ip):
+            self._set_status(f"Unblocked IP {ip}.")
+        blocked = self.server.get_blocked_ips()
+        self._last_blocked_sig = [(b["ip"], b["attempts"]) for b in blocked]
+        self._render_blocked_ips(blocked)
+
+    def _unblock_all_ips(self) -> None:
+        if not self.server:
+            return
+        n = self.server.unblock_all_ips()
+        if n:
+            self._set_status(f"Unblocked {n} IP address(es).")
+        self._last_blocked_sig = []
+        self._render_blocked_ips([])
+
+    def _render_blocked_ips(self, blocked: list[dict]) -> None:
+        for child in self.blocked_list.winfo_children():
+            child.destroy()
+
+        count = len(blocked)
+        if count:
+            self.blocked_badge_lbl.configure(text=f"•  {count} blocked")
+        else:
+            self.blocked_badge_lbl.configure(text="")
+
+        if not blocked:
+            ctk.CTkLabel(
+                self.blocked_list,
+                text="No blocked IPs.\nIPs are automatically blocked after 10 consecutive failed password attempts.",
+                font=self.f_small,
+                text_color=TEXT_MUTED,
+                justify="center",
+            ).pack(pady=18)
+            return
+
+        if count > 1:
+            top_bar = ctk.CTkFrame(self.blocked_list, fg_color="transparent")
+            top_bar.pack(fill="x", padx=2, pady=(0, 4))
+            ctk.CTkButton(
+                top_bar,
+                text=f"Unblock All ({count})",
+                width=110,
+                height=24,
+                corner_radius=7,
+                font=self.f_caption,
+                fg_color=BG_ELEVATED,
+                hover_color=ACCENT_GREEN,
+                text_color=TEXT_PRIMARY,
+                command=self._unblock_all_ips,
+            ).pack(side="right")
+
+        for item in blocked:
+            ip = item["ip"]
+            attempts = item.get("attempts", 10)
+            ts = item.get("blocked_at")
+            time_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else ""
+
+            row = ctk.CTkFrame(
+                self.blocked_list,
+                fg_color=BG_CARD,
+                corner_radius=9,
+                border_width=1,
+                border_color="#4c1d24",
+            )
+            row.pack(fill="x", pady=3, padx=2)
+
+            info = ctk.CTkFrame(row, fg_color="transparent")
+            info.pack(side="left", padx=12, pady=8)
+
+            ctk.CTkLabel(
+                info,
+                text=ip,
+                font=ctk.CTkFont(family=FONT_MONO, size=12, weight="bold"),
+                text_color="#fca5a5",
+            ).pack(side="left", padx=(0, 10))
+
+            detail = f"{attempts} failed attempts" + (f"  •  {time_str}" if time_str else "")
+            ctk.CTkLabel(
+                info,
+                text=detail,
+                font=self.f_caption,
+                text_color=TEXT_SECONDARY,
+            ).pack(side="left")
+
+            ctk.CTkButton(
+                row,
+                text="Unblock",
+                width=78,
+                height=26,
+                corner_radius=7,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                fg_color=ACCENT_GREEN,
+                hover_color=ACCENT_GREEN_HOVER,
+                text_color="#ffffff",
+                command=lambda target_ip=ip: self._unblock_ip(target_ip),
+            ).pack(side="right", padx=10, pady=6)
 
     def _update_header_pill(self, client_count: int = 0) -> None:
         if self.server_running:

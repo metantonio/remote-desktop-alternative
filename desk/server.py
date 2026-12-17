@@ -5,7 +5,9 @@ streams JPEG frames to every controller, and injects their mouse/keyboard.
 """
 from __future__ import annotations
 import asyncio
+import hmac
 import logging
+import time
 
 from . import protocol
 from .transport import DeskWS
@@ -27,9 +29,12 @@ class DeskServer:
         self._running = False
         self.screen_w, self.screen_h = 0, 0
         self.password = getattr(cfg, "password", "")
+        self.max_failed_attempts = max(1, int(getattr(cfg, "max_failed_attempts", 10)))
         self._initialized_conns = set()
         self._authenticated_conns = set()
         self._client_names: dict[str, str] = {}
+        self._failed_attempts: dict[str, int] = {}
+        self._blocked_ips: dict[str, dict] = {}
         disc_port = getattr(cfg, "discovery_port", 8766)
         self._beacon = BeaconBroadcaster(
             port=self.cfg.port,
@@ -100,21 +105,107 @@ class DeskServer:
             return
         await self.dispatch(obj, conn=conn)
 
+    @staticmethod
+    def _extract_client_ip(conn) -> str | None:
+        if conn is None:
+            return None
+        ws = getattr(conn, "ws", None)
+        addr = getattr(ws, "remote_address", None)
+        if isinstance(addr, (tuple, list)) and len(addr) >= 1 and addr[0]:
+            return str(addr[0])
+        name = str(getattr(conn, "name", "") or "").strip()
+        if not name:
+            return None
+        # Handle stringified tuple like "('192.168.1.5', 54321)"
+        if name.startswith("(") and "'" in name:
+            parts = name.split("'")
+            if len(parts) >= 2 and parts[1]:
+                return parts[1]
+        if ":" in name and not name.startswith("["):
+            return name.rsplit(":", 1)[0]
+        return name
+
+    def is_ip_blocked(self, ip: str) -> bool:
+        return ip in self._blocked_ips
+
+    def get_blocked_ips(self) -> list[dict]:
+        """Return a snapshot of currently blocked IPs for UI display."""
+        return [dict(v) for v in self._blocked_ips.values()]
+
+    def unblock_ip(self, ip: str) -> bool:
+        """Unblock an IP and reset its consecutive failed attempt counter."""
+        removed = self._blocked_ips.pop(ip, None) is not None
+        self._failed_attempts.pop(ip, None)
+        if removed:
+            log.info("Unblocked IP %s", ip)
+        return removed
+
+    def unblock_all_ips(self) -> int:
+        count = len(self._blocked_ips)
+        self._blocked_ips.clear()
+        self._failed_attempts.clear()
+        if count:
+            log.info("Unblocked all %d blocked IP(s)", count)
+        return count
+
     async def dispatch(self, obj, conn=None):
         kind, data = obj
+        client_ip = self._extract_client_ip(conn)
+
         if kind == "hello":
+            # Reject blocked IPs immediately
+            if client_ip and client_ip in self._blocked_ips:
+                log.warning("Rejected connection from blocked IP %s", client_ip)
+                if conn:
+                    await conn.push_frame(protocol.enc_hello(
+                        role="server",
+                        auth="unauthorized",
+                        error="IP blocked due to too many failed attempts",
+                    ))
+                    await conn.push_frame(protocol.enc_log("Connection rejected: Your IP is blocked."))
+                    await conn.close()
+                return
+
             # Check password authentication
             if self.password:
                 client_pass = str(data.get("password", "")) if isinstance(data, dict) else ""
-                if client_pass != self.password:
-                    log.warning("Authentication failed for client %r", getattr(conn, "name", "unknown"))
+                if not hmac.compare_digest(client_pass.encode("utf-8"), self.password.encode("utf-8")):
+                    err_msg = "Invalid password"
+                    if client_ip:
+                        count = self._failed_attempts.get(client_ip, 0) + 1
+                        self._failed_attempts[client_ip] = count
+                        if count >= self.max_failed_attempts:
+                            self._blocked_ips[client_ip] = {
+                                "ip": client_ip,
+                                "attempts": count,
+                                "blocked_at": time.time(),
+                            }
+                            err_msg = f"Too many failed attempts ({count}). IP blocked."
+                            log.warning(
+                                "Blocked IP %s after %d consecutive failed password attempts",
+                                client_ip, count,
+                            )
+                        else:
+                            remaining = self.max_failed_attempts - count
+                            err_msg = f"Invalid password ({remaining} attempts remaining)"
+                            log.warning(
+                                "Authentication failed for IP %s (%d/%d)",
+                                client_ip, count, self.max_failed_attempts,
+                            )
+                    else:
+                        log.warning("Authentication failed for client %r", getattr(conn, "name", "unknown"))
+
                     if conn:
                         await conn.push_frame(protocol.enc_hello(
-                            role="server", auth="unauthorized", error="Invalid password"
+                            role="server", auth="unauthorized", error=err_msg
                         ))
-                        await conn.push_frame(protocol.enc_log("Authentication failed: Invalid password."))
+                        await conn.push_frame(protocol.enc_log(f"Authentication failed: {err_msg}"))
                         await conn.close()
                     return
+
+                # Successful login resets consecutive failure streak for this IP
+                if client_ip:
+                    self._failed_attempts.pop(client_ip, None)
                 if conn:
                     self._authenticated_conns.add(conn.name)
             else:
