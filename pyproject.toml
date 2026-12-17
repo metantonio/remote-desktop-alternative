@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gui = [
+    "customtkinter>=5.2",
     "pygame-ce>=2.5; python_version>='3.14'",
     "pygame>=2.0; python_version<'3.14'",
 ]

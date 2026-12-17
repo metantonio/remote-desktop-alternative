@@ -29,6 +29,7 @@ class DeskServer:
         self.password = getattr(cfg, "password", "")
         self._initialized_conns = set()
         self._authenticated_conns = set()
+        self._client_names: dict[str, str] = {}
         disc_port = getattr(cfg, "discovery_port", 8766)
         self._beacon = BeaconBroadcaster(
             port=self.cfg.port,
@@ -120,6 +121,10 @@ class DeskServer:
                 if conn:
                     self._authenticated_conns.add(conn.name)
 
+            if conn and isinstance(data, dict):
+                label = str(data.get("name", "")).strip()
+                if label:
+                    self._client_names[conn.name] = label
             target = [conn] if conn else list(self.ws.clients.values())
             for c in target:
                 await c.push_frame(protocol.enc_hello(
@@ -154,6 +159,31 @@ class DeskServer:
             await asyncio.to_thread(self.injector.text, data)
         else:
             pass
+
+    def get_connected_clients(self) -> list[dict]:
+        """Return a snapshot of currently connected clients for UI display."""
+        result = []
+        for conn_id, conn in list(self.ws.clients.items()):
+            addr = getattr(conn.ws, "remote_address", None)
+            if isinstance(addr, (tuple, list)) and len(addr) >= 2:
+                addr_str = f"{addr[0]}:{addr[1]}"
+            else:
+                addr_str = str(conn_id)
+            result.append({
+                "id": conn_id,
+                "name": self._client_names.get(conn_id, "Remote Client"),
+                "address": addr_str,
+                "authenticated": (not self.password) or (conn_id in self._authenticated_conns),
+            })
+        return result
+
+    async def disconnect_client(self, conn_id: str) -> None:
+        conn = self.ws.clients.get(conn_id)
+        if conn:
+            await conn.close()
+            self._authenticated_conns.discard(conn_id)
+            self._initialized_conns.discard(conn_id)
+            self._client_names.pop(conn_id, None)
 
     async def stop(self):
         self._running = False

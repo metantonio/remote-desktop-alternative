@@ -1,673 +1,891 @@
-"""Graphical launcher for Desk (AnyDesk alternative).
-Provides a modern, robust, cross-platform GUI to share or control a desktop.
-Immune to macOS Dark Mode / Tkinter theme glitches.
+"""Modern graphical launcher for Desk (AnyDesk alternative) built with CustomTkinter.
+
+Provides an AnyDesk-inspired dark UI to share this computer (Host) or
+connect to and control a remote computer (Client), with live server status,
+connected client management, multi-IP selection, LAN auto-discovery, and
+recent connection history.
 """
 from __future__ import annotations
+
 import asyncio
+import json
 import logging
 import random
+import socket
 import sys
 import threading
-import tkinter as tk
-from tkinter import ttk, messagebox
+import time
+from pathlib import Path
+from tkinter import messagebox
 
-from .config import Config
+import customtkinter as ctk
+
 from .capture import Capture
+from .cli import get_local_ips
+from .client import GuiClient
+from .config import Config
+from .discovery import BeaconListener
 from .injector import Injector
 from .server import DeskServer
-from .client import GuiClient
-from .cli import get_local_ips
-from .discovery import BeaconListener
 
 log = logging.getLogger("desk.launcher")
 
-# Cross-platform fonts
-FONT_FAMILY = "Helvetica" if sys.platform == "darwin" else "Segoe UI"
+# Cross-platform typography
+FONT_FAMILY = "SF Pro Display" if sys.platform == "darwin" else "Segoe UI"
 FONT_MONO = "SF Mono" if sys.platform == "darwin" else "Consolas"
 
-# Unified sleek modern palette (works identically on Windows, macOS Dark/Light, Linux)
-COLOR_BG_ROOT = "#16191f"
-COLOR_BG_HEADER = "#0f1115"
-COLOR_BG_CARD = "#21252d"
-COLOR_BORDER = "#323742"
-COLOR_TEXT = "#f1f5f9"
-COLOR_TEXT_MUTED = "#94a3b8"
+# Refined dark slate palette (AnyDesk-inspired, high contrast, cohesive)
+BG_WINDOW = "#0d1017"
+BG_HEADER = "#131722"
+BG_CARD = "#181d2a"
+BG_SURFACE = "#111520"
+BG_ELEVATED = "#22293a"
+BORDER_SUBTLE = "#262e42"
+BORDER_STRONG = "#35405a"
 
-# High-contrast input palette (unmistakable input fields on any OS)
-COLOR_INPUT_BG = "#ffffff"
-COLOR_INPUT_FG = "#0f172a"
-COLOR_INPUT_BORDER = "#475569"
+TEXT_PRIMARY = "#f8fafc"
+TEXT_SECONDARY = "#94a3b8"
+TEXT_MUTED = "#64748b"
 
-COLOR_BTN_BLUE = "#2563eb"
-COLOR_BTN_BLUE_ACTIVE = "#1d4ed8"
-COLOR_BTN_GREEN = "#16a34a"
-COLOR_BTN_GREEN_ACTIVE = "#15803d"
-COLOR_BTN_RED = "#dc2626"
-COLOR_BTN_RED_ACTIVE = "#b91c1c"
-COLOR_BTN_SEC = "#333842"
-COLOR_BTN_SEC_ACTIVE = "#404652"
+ACCENT_BLUE = "#3b82f6"
+ACCENT_BLUE_HOVER = "#2563eb"
+ACCENT_GREEN = "#10b981"
+ACCENT_GREEN_HOVER = "#059669"
+ACCENT_RED = "#ef4444"
+ACCENT_RED_HOVER = "#dc2626"
+ACCENT_AMBER = "#f59e0b"
+
+BADGE_IDLE_BG = "#1e2536"
+BADGE_LIVE_BG = "#0d3326"
+BADGE_WARN_BG = "#33260d"
+
+RECENT_FILE = Path.home() / ".desk_recent.json"
+MAX_RECENT = 5
+
+
+def _load_recent() -> list[str]:
+    try:
+        if RECENT_FILE.exists():
+            data = json.loads(RECENT_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x) for x in data if isinstance(x, str) and x.strip()][:MAX_RECENT]
+    except Exception:
+        pass
+    return []
+
+
+def _save_recent(items: list[str]) -> None:
+    try:
+        RECENT_FILE.write_text(json.dumps(items[:MAX_RECENT], indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
 
 
 class DeskLauncherApp:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("Desk - Remote Desktop")
-        self.root.geometry("620x700")
-        self.root.minsize(560, 620)
-        self.root.configure(bg=COLOR_BG_ROOT)
+    """Main CustomTkinter application window for Desk."""
 
+    def __init__(self, root: ctk.CTk):
+        self.root = root
+        self.root.title("Desk — Remote Desktop")
+        self.root.geometry("720x780")
+        self.root.minsize(640, 700)
+        self.root.configure(fg_color=BG_WINDOW)
+        self._center_window(720, 780)
+
+        # Runtime state
         self.server: DeskServer | None = None
         self.server_thread: threading.Thread | None = None
         self.server_loop: asyncio.AbstractEventLoop | None = None
         self.server_running = False
+        self.server_started_at: float = 0.0
+        self._poll_job: str | None = None
+        self._last_clients_sig: list[tuple] = []
+        self._last_discovered_sig: list[tuple] = []
 
-        self._init_ttk_style()
+        self.local_ips: list[str] = get_local_ips() or ["127.0.0.1"]
+        self.selected_ip: str = self.local_ips[0]
+        self.recent_hosts: list[str] = _load_recent()
+        self.hostname: str = socket.gethostname()
+
+        # Fonts
+        self.f_brand = ctk.CTkFont(family=FONT_FAMILY, size=18, weight="bold")
+        self.f_h2 = ctk.CTkFont(family=FONT_FAMILY, size=13, weight="bold")
+        self.f_body = ctk.CTkFont(family=FONT_FAMILY, size=12)
+        self.f_small = ctk.CTkFont(family=FONT_FAMILY, size=11)
+        self.f_caption = ctk.CTkFont(family=FONT_FAMILY, size=10)
+        self.f_cta = ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold")
+        self.f_mono_hero = ctk.CTkFont(family=FONT_MONO, size=20, weight="bold")
+        self.f_mono = ctk.CTkFont(family=FONT_MONO, size=12)
+        self.f_mono_sm = ctk.CTkFont(family=FONT_MONO, size=11)
+
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Start auto-discovery listener
+        # Start LAN auto-discovery listener
         self.listener = BeaconListener(on_update=self._on_discovered_devices)
         self.listener.start()
 
-    def _init_ttk_style(self):
-        style = ttk.Style()
+        # Start periodic UI refresh for server uptime & connected clients
+        self._schedule_poll()
+
+    def _center_window(self, w: int, h: int) -> None:
         try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        # Style treeview for discovered computers
-        style.configure(
-            "Discovered.Treeview",
-            background="#0f1115",
-            foreground="#f1f5f9",
-            fieldbackground="#0f1115",
-            borderwidth=1,
-            rowheight=26,
-            font=(FONT_FAMILY, 9),
-        )
-        style.configure(
-            "Discovered.Treeview.Heading",
-            background=COLOR_BG_CARD,
-            foreground="#f1f5f9",
-            relief="flat",
-            font=(FONT_FAMILY, 9, "bold"),
-        )
-        style.map("Discovered.Treeview", background=[("selected", COLOR_BTN_BLUE)])
-
-    def _build_ui(self):
-        # 1. Header Frame
-        header = tk.Frame(self.root, bg=COLOR_BG_HEADER, height=60)
-        header.pack(fill=tk.X)
-
-        title = tk.Label(
-            header,
-            text="DESK REMOTE",
-            font=(FONT_FAMILY, 15, "bold"),
-            fg=COLOR_TEXT,
-            bg=COLOR_BG_HEADER,
-        )
-        title.pack(side=tk.LEFT, padx=18, pady=12)
-
-        subtitle = tk.Label(
-            header,
-            text="v1.1 Cross-Platform Remote Desktop",
-            font=(FONT_FAMILY, 9),
-            fg=COLOR_TEXT_MUTED,
-            bg=COLOR_BG_HEADER,
-        )
-        subtitle.pack(side=tk.LEFT, pady=16)
-
-        # 2. Modern Navigation Bar (Uses tk.Label for 100% reliable clicks on macOS)
-        nav_frame = tk.Frame(self.root, bg=COLOR_BG_HEADER, height=44)
-        nav_frame.pack(fill=tk.X)
-
-        self.tab_nav_share = tk.Label(
-            nav_frame,
-            text=" 📤 Share This Computer (Host) ",
-            font=(FONT_FAMILY, 10, "bold"),
-            bg=COLOR_BTN_BLUE,
-            fg="#ffffff",
-            padx=16,
-            pady=8,
-            cursor="hand2",
-            relief=tk.FLAT,
-        )
-        self.tab_nav_share.pack(side=tk.LEFT, padx=(18, 6), pady=(0, 6))
-        self.tab_nav_share.bind("<Button-1>", lambda e: self._switch_to_share())
-
-        self.tab_nav_client = tk.Label(
-            nav_frame,
-            text=" 💻 Control Remote PC (Client) ",
-            font=(FONT_FAMILY, 10, "bold"),
-            bg=COLOR_BTN_SEC,
-            fg=COLOR_TEXT_MUTED,
-            padx=16,
-            pady=8,
-            cursor="hand2",
-            relief=tk.FLAT,
-        )
-        self.tab_nav_client.pack(side=tk.LEFT, padx=6, pady=(0, 6))
-        self.tab_nav_client.bind("<Button-1>", lambda e: self._switch_to_client())
-
-        # 3. Main Content Container using Grid Stack (tkraise)
-        self.container = tk.Frame(self.root, bg=COLOR_BG_ROOT)
-        self.container.pack(fill=tk.BOTH, expand=True, padx=14, pady=10)
-        self.container.grid_rowconfigure(0, weight=1)
-        self.container.grid_columnconfigure(0, weight=1)
-
-        # Tab 1: Share Container
-        self.share_container = tk.Frame(self.container, bg=COLOR_BG_ROOT)
-        self.share_container.grid(row=0, column=0, sticky="nsew")
-        self._build_share_view(self.share_container)
-
-        # Tab 2: Client Container
-        self.client_container = tk.Frame(self.container, bg=COLOR_BG_ROOT)
-        self.client_container.grid(row=0, column=0, sticky="nsew")
-        self._build_client_view(self.client_container)
-
-        # Start on Share view
-        self._switch_to_share()
-
-        # 4. Status Bar
-        self.status_var = tk.StringVar(value="Ready.")
-        status_bar = tk.Label(
-            self.root,
-            textvariable=self.status_var,
-            bd=1,
-            relief=tk.FLAT,
-            anchor=tk.W,
-            font=(FONT_FAMILY, 9),
-            bg=COLOR_BG_HEADER,
-            fg=COLOR_TEXT_MUTED,
-            padx=12,
-            pady=6,
-        )
-        status_bar.pack(side=tk.BOTTOM, fill=tk.X)
-
-    def _switch_to_share(self):
-        self.share_container.tkraise()
-        try:
-            self.tab_nav_share.config(bg=COLOR_BTN_BLUE, fg="#ffffff")
-            self.tab_nav_client.config(bg=COLOR_BTN_SEC, fg=COLOR_TEXT_MUTED)
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            x = max(0, (sw - w) // 2)
+            y = max(0, (sh - h) // 2 - 20)
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
         except Exception:
             pass
 
-    def _switch_to_client(self):
-        self.client_container.tkraise()
-        try:
-            self.tab_nav_client.config(bg=COLOR_BTN_BLUE, fg="#ffffff")
-            self.tab_nav_share.config(bg=COLOR_BTN_SEC, fg=COLOR_TEXT_MUTED)
-        except Exception:
-            pass
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        # 1. Top Header Bar
+        header = ctk.CTkFrame(self.root, fg_color=BG_HEADER, corner_radius=0, height=68)
+        header.pack(fill="x", side="top")
+        header.pack_propagate(False)
 
-    def _build_share_view(self, parent: tk.Frame):
-        desc = tk.Label(
+        header_inner = ctk.CTkFrame(header, fg_color="transparent")
+        header_inner.pack(fill="both", expand=True, padx=20, pady=12)
+
+        # Left: Brand mark + title + hostname
+        brand_row = ctk.CTkFrame(header_inner, fg_color="transparent")
+        brand_row.pack(side="left", fill="y")
+
+        logo_pill = ctk.CTkFrame(
+            brand_row, width=36, height=36, corner_radius=10, fg_color=ACCENT_BLUE
+        )
+        logo_pill.pack(side="left", padx=(0, 12))
+        logo_pill.pack_propagate(False)
+        ctk.CTkLabel(
+            logo_pill,
+            text="D",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=18, weight="bold"),
+            text_color="#ffffff",
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
+        title_col = ctk.CTkFrame(brand_row, fg_color="transparent")
+        title_col.pack(side="left")
+
+        title_line = ctk.CTkFrame(title_col, fg_color="transparent")
+        title_line.pack(anchor="w")
+        ctk.CTkLabel(
+            title_line, text="DESK", font=self.f_brand, text_color=TEXT_PRIMARY
+        ).pack(side="left")
+        ctk.CTkLabel(
+            title_line,
+            text=f"  •  {self.hostname}",
+            font=self.f_small,
+            text_color=TEXT_MUTED,
+        ).pack(side="left", pady=(2, 0))
+
+        ctk.CTkLabel(
+            title_col,
+            text="Cross-Platform Remote Desktop",
+            font=self.f_caption,
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w")
+
+        # Right: Live Host Status Pill
+        self.status_pill = ctk.CTkFrame(
+            header_inner,
+            fg_color=BADGE_IDLE_BG,
+            corner_radius=20,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+        )
+        self.status_pill.pack(side="right", pady=4)
+
+        self.status_dot = ctk.CTkLabel(
+            self.status_pill,
+            text="●",
+            font=ctk.CTkFont(size=12),
+            text_color=TEXT_MUTED,
+        )
+        self.status_dot.pack(side="left", padx=(12, 6), pady=5)
+
+        self.status_pill_label = ctk.CTkLabel(
+            self.status_pill,
+            text="Host Offline",
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            text_color=TEXT_SECONDARY,
+        )
+        self.status_pill_label.pack(side="left", padx=(0, 12), pady=5)
+
+        # Divider under header
+        ctk.CTkFrame(self.root, height=1, fg_color=BORDER_SUBTLE, corner_radius=0).pack(
+            fill="x"
+        )
+
+        # 2. Navigation Bar (Segmented Control)
+        nav_wrap = ctk.CTkFrame(self.root, fg_color=BG_WINDOW)
+        nav_wrap.pack(fill="x", padx=20, pady=(14, 6))
+
+        self.mode_switch = ctk.CTkSegmentedButton(
+            nav_wrap,
+            values=["Share This PC (Host)", "Control Remote PC (Client)"],
+            command=self._on_mode_change,
+            height=38,
+            corner_radius=10,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=BG_CARD,
+            selected_color=ACCENT_BLUE,
+            selected_hover_color=ACCENT_BLUE_HOVER,
+            unselected_color=BG_CARD,
+            unselected_hover_color=BG_ELEVATED,
+            text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_MUTED,
+        )
+        self.mode_switch.pack(fill="x")
+        self.mode_switch.set("Share This PC (Host)")
+
+        # 3. Main Content Stack
+        self.content = ctk.CTkFrame(self.root, fg_color="transparent")
+        self.content.pack(fill="both", expand=True, padx=20, pady=(6, 10))
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
+
+        self.host_view = ctk.CTkFrame(self.content, fg_color="transparent")
+        self.host_view.grid(row=0, column=0, sticky="nsew")
+        self._build_host_view(self.host_view)
+
+        self.client_view = ctk.CTkFrame(self.content, fg_color="transparent")
+        self.client_view.grid(row=0, column=0, sticky="nsew")
+        self._build_client_view(self.client_view)
+
+        self.host_view.tkraise()
+
+        # 4. Footer Status Bar
+        ctk.CTkFrame(self.root, height=1, fg_color=BORDER_SUBTLE, corner_radius=0).pack(
+            fill="x", side="bottom"
+        )
+        footer = ctk.CTkFrame(self.root, fg_color=BG_HEADER, corner_radius=0, height=32)
+        footer.pack(fill="x", side="bottom")
+        footer.pack_propagate(False)
+
+        self.footer_status = ctk.CTkLabel(
+            footer,
+            text="Ready",
+            font=self.f_small,
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.footer_status.pack(side="left", padx=18)
+
+        platform_name = {"win32": "Windows", "darwin": "macOS"}.get(
+            sys.platform, "Linux"
+        )
+        ctk.CTkLabel(
+            footer,
+            text=f"Desk v1.2  •  {platform_name}",
+            font=self.f_caption,
+            text_color=TEXT_MUTED,
+        ).pack(side="right", padx=18)
+
+    def _make_card(self, parent, title: str, subtitle: str | None = None) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(
             parent,
-            text="Allow another computer on your network to view and control this screen.",
-            font=(FONT_FAMILY, 10),
-            bg=COLOR_BG_ROOT,
-            fg=COLOR_TEXT_MUTED,
+            fg_color=BG_CARD,
+            corner_radius=14,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
         )
-        desc.pack(anchor=tk.W, pady=(0, 8))
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.pack(fill="x", padx=16, pady=(12, 6))
 
-        # Box 1: Address
-        addr_box = tk.LabelFrame(
-            parent,
-            text=" 📡 Connection Address (Give this to peer) ",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-            bd=1,
-            relief=tk.SOLID,
-            padx=12,
-            pady=8,
+        ctk.CTkLabel(
+            hdr, text=title, font=self.f_h2, text_color=TEXT_PRIMARY
+        ).pack(side="left")
+
+        if subtitle:
+            ctk.CTkLabel(
+                hdr, text=subtitle, font=self.f_caption, text_color=TEXT_MUTED
+            ).pack(side="right")
+
+        return card
+
+    # ------------------------------------------------------------------
+    # Host View (Share This PC)
+    # ------------------------------------------------------------------
+    def _build_host_view(self, parent: ctk.CTkFrame) -> None:
+        # Card 1: This Desk Address (Hero)
+        addr_card = self._make_card(
+            parent, "This Desk Address", "Share this address with the remote controller"
         )
-        addr_box.pack(fill=tk.X, pady=(0, 8))
+        addr_card.pack(fill="x", pady=(0, 10))
 
-        self.local_ips = get_local_ips()
-        primary_ip = self.local_ips[0] if self.local_ips else "127.0.0.1"
-        self.addr_var = tk.StringVar(value=f"{primary_ip}:8765")
+        hero_row = ctk.CTkFrame(addr_card, fg_color="transparent")
+        hero_row.pack(fill="x", padx=16, pady=(2, 8))
 
-        addr_row = tk.Frame(addr_box, bg=COLOR_BG_CARD)
-        addr_row.pack(fill=tk.X)
-
-        self.addr_entry = tk.Entry(
-            addr_row,
-            textvariable=self.addr_var,
-            font=(FONT_MONO, 11, "bold"),
-            bg=COLOR_INPUT_BG,
-            fg=COLOR_INPUT_FG,
-            insertbackground="#000000",
-            relief=tk.SOLID,
-            bd=1,
-            state="readonly",
+        addr_pill = ctk.CTkFrame(
+            hero_row,
+            fg_color=BG_SURFACE,
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER_STRONG,
+            height=48,
         )
-        self.addr_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
+        addr_pill.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        addr_pill.pack_propagate(False)
 
-        btn_copy = tk.Button(
-            addr_row,
-            text="Copy",
-            width=7,
-            bg=COLOR_BTN_SEC,
-            fg=COLOR_TEXT,
-            relief=tk.FLAT,
+        self.lbl_address = ctk.CTkLabel(
+            addr_pill,
+            text=f"{self.selected_ip}:8765",
+            font=self.f_mono_hero,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        self.lbl_address.pack(side="left", padx=14, fill="both", expand=True)
+
+        self.btn_copy_addr = ctk.CTkButton(
+            hero_row,
+            text="Copy Address",
+            width=126,
+            height=48,
+            corner_radius=10,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+            fg_color=BG_ELEVATED,
+            hover_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
             command=self._copy_address,
         )
-        btn_copy.pack(side=tk.RIGHT)
+        self.btn_copy_addr.pack(side="right")
 
-        # Box 2: Security & Password/PIN
-        sec_box = tk.LabelFrame(
-            parent,
-            text=" 🔒 Security & Password (Optional) ",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-            bd=1,
-            relief=tk.SOLID,
-            padx=12,
-            pady=10,
+        # Network interface / IP selector row
+        net_row = ctk.CTkFrame(addr_card, fg_color="transparent")
+        net_row.pack(fill="x", padx=16, pady=(0, 12))
+
+        ctk.CTkLabel(
+            net_row,
+            text="Network Interface:",
+            font=self.f_small,
+            text_color=TEXT_SECONDARY,
+        ).pack(side="left", padx=(0, 8))
+
+        self.ip_menu = ctk.CTkOptionMenu(
+            net_row,
+            values=self.local_ips,
+            command=self._on_ip_selected,
+            height=30,
+            width=190,
+            corner_radius=8,
+            font=self.f_mono_sm,
+            fg_color=BG_SURFACE,
+            button_color=BG_ELEVATED,
+            button_hover_color=BORDER_STRONG,
+            dropdown_fg_color=BG_CARD,
+            dropdown_hover_color=BG_ELEVATED,
+            text_color=TEXT_PRIMARY,
         )
-        sec_box.pack(fill=tk.X, pady=(0, 8))
+        self.ip_menu.set(self.selected_ip)
+        self.ip_menu.pack(side="left", padx=(0, 8))
 
-        # Row 1: Input field + Show/Hide + Generate PIN button
-        sec_input_row = tk.Frame(sec_box, bg=COLOR_BG_CARD)
-        sec_input_row.pack(fill=tk.X, pady=(0, 6))
+        ctk.CTkButton(
+            net_row,
+            text="Refresh IPs",
+            width=88,
+            height=30,
+            corner_radius=8,
+            font=self.f_small,
+            fg_color=BG_SURFACE,
+            hover_color=BG_ELEVATED,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            command=self._refresh_ips,
+        ).pack(side="left")
 
-        tk.Label(
-            sec_input_row,
-            text="Password / PIN:",
-            font=(FONT_FAMILY, 10, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        # Card 2: Security & Access
+        sec_card = self._make_card(parent, "Security & Access")
+        sec_card.pack(fill="x", pady=(0, 10))
 
-        self.host_pass_var = tk.StringVar(value="")
-        self.host_pass_entry = tk.Entry(
-            sec_input_row,
-            textvariable=self.host_pass_var,
-            show="",
-            font=(FONT_MONO, 11),
-            bg=COLOR_INPUT_BG,
-            fg=COLOR_INPUT_FG,
-            insertbackground="#000000",
-            relief=tk.SOLID,
-            bd=1,
-            width=14,
+        # Security status badge inside card header (re-attached via row)
+        sec_row = ctk.CTkFrame(sec_card, fg_color="transparent")
+        sec_row.pack(fill="x", padx=16, pady=(2, 8))
+
+        self.host_pass_entry = ctk.CTkEntry(
+            sec_row,
+            placeholder_text="Optional password or 6-digit PIN (blank = open access)",
+            height=38,
+            corner_radius=9,
+            font=self.f_mono,
+            fg_color=BG_SURFACE,
+            border_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+            placeholder_text_color=TEXT_MUTED,
         )
-        self.host_pass_entry.pack(side=tk.LEFT, padx=(0, 8), ipady=3)
+        self.host_pass_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.host_pass_entry.bind("<KeyRelease>", lambda _e: self._update_security_badge())
 
         self.host_show_pass = True
-
-        def toggle_host_pass():
-            self.host_show_pass = not self.host_show_pass
-            self.host_pass_entry.config(show="" if self.host_show_pass else "*")
-            btn_show_host.config(text="Hide" if self.host_show_pass else "Show")
-
-        btn_show_host = tk.Button(
-            sec_input_row,
+        self.btn_host_eye = ctk.CTkButton(
+            sec_row,
             text="Hide",
-            width=5,
-            bg=COLOR_BTN_SEC,
-            fg=COLOR_TEXT,
-            relief=tk.FLAT,
-            command=toggle_host_pass,
+            width=58,
+            height=38,
+            corner_radius=9,
+            font=self.f_small,
+            fg_color=BG_ELEVATED,
+            hover_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+            command=self._toggle_host_pass,
         )
-        btn_show_host.pack(side=tk.LEFT, padx=(0, 8))
+        self.btn_host_eye.pack(side="left", padx=(0, 8))
 
-        def generate_pin():
-            pin = f"{random.randint(100000, 999999)}"
-            self.host_pass_var.set(pin)
-            self.host_show_pass = True
-            self.host_pass_entry.config(show="")
-            btn_show_host.config(text="Hide")
-            # Update prominent badge
-            self.lbl_pin_display.config(
-                text=f"🔑 Generated PIN:  {pin}",
-                fg="#22c55e",
-            )
-            self.btn_copy_pin.pack(side=tk.RIGHT)
-
-        btn_pin = tk.Button(
-            sec_input_row,
-            text="🎲 Generate PIN",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BTN_SEC,
-            fg=COLOR_TEXT,
-            relief=tk.FLAT,
-            command=generate_pin,
+        self.btn_gen_pin = ctk.CTkButton(
+            sec_row,
+            text="Generate PIN",
+            width=106,
+            height=38,
+            corner_radius=9,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+            fg_color=BG_ELEVATED,
+            hover_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+            command=self._generate_pin,
         )
-        btn_pin.pack(side=tk.LEFT)
+        self.btn_gen_pin.pack(side="left")
 
-        # Row 2: Prominent PIN / Password Banner
-        pin_banner_frame = tk.Frame(sec_box, bg=COLOR_BG_CARD)
-        pin_banner_frame.pack(fill=tk.X, pady=(4, 0))
+        sec_foot = ctk.CTkFrame(sec_card, fg_color="transparent")
+        sec_foot.pack(fill="x", padx=16, pady=(0, 12))
 
-        self.lbl_pin_display = tk.Label(
-            pin_banner_frame,
-            text="Leave blank for open access, or type a custom password above.",
-            font=(FONT_FAMILY, 9),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT_MUTED,
+        self.lbl_sec_badge = ctk.CTkLabel(
+            sec_foot,
+            text="● Open access — anyone on your network can connect",
+            font=self.f_small,
+            text_color=ACCENT_AMBER,
         )
-        self.lbl_pin_display.pack(side=tk.LEFT)
+        self.lbl_sec_badge.pack(side="left")
 
-        def copy_pin():
-            val = self.host_pass_var.get()
-            if val:
-                self.root.clipboard_clear()
-                self.root.clipboard_append(val)
-                self.status_var.set(f"Copied PIN '{val}' to clipboard.")
-
-        self.btn_copy_pin = tk.Button(
-            pin_banner_frame,
-            text="📋 Copy PIN",
-            font=(FONT_FAMILY, 8, "bold"),
-            bg=COLOR_BTN_SEC,
-            fg=COLOR_TEXT,
-            relief=tk.FLAT,
-            command=copy_pin,
+        self.btn_copy_pin = ctk.CTkButton(
+            sec_foot,
+            text="Copy PIN",
+            width=82,
+            height=26,
+            corner_radius=7,
+            font=self.f_caption,
+            fg_color=BG_SURFACE,
+            hover_color=BG_ELEVATED,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            command=self._copy_pin,
         )
-        # Hidden initially until PIN generated
-        self.btn_copy_pin.pack_forget()
 
-        # Box 3: Options (Port, FPS, Quality)
-        opts_box = tk.LabelFrame(
+        # Card 3: Stream Settings
+        opts_card = self._make_card(parent, "Stream Settings")
+        opts_card.pack(fill="x", pady=(0, 10))
+
+        opts_grid = ctk.CTkFrame(opts_card, fg_color="transparent")
+        opts_grid.pack(fill="x", padx=16, pady=(2, 14))
+        opts_grid.grid_columnconfigure(0, weight=1)
+        opts_grid.grid_columnconfigure(1, weight=2)
+        opts_grid.grid_columnconfigure(2, weight=2)
+
+        # Col 0: Port
+        port_col = ctk.CTkFrame(opts_grid, fg_color="transparent")
+        port_col.grid(row=0, column=0, sticky="ew", padx=(0, 14))
+        ctk.CTkLabel(
+            port_col, text="Port", font=self.f_small, text_color=TEXT_SECONDARY
+        ).pack(anchor="w", pady=(0, 4))
+        self.port_entry = ctk.CTkEntry(
+            port_col,
+            height=34,
+            width=88,
+            corner_radius=8,
+            font=self.f_mono,
+            fg_color=BG_SURFACE,
+            border_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+        )
+        self.port_entry.insert(0, "8765")
+        self.port_entry.pack(anchor="w")
+        self.port_entry.bind("<KeyRelease>", lambda _e: self._update_address_preview())
+
+        # Col 1: FPS
+        fps_col = ctk.CTkFrame(opts_grid, fg_color="transparent")
+        fps_col.grid(row=0, column=1, sticky="ew", padx=(0, 14))
+        ctk.CTkLabel(
+            fps_col, text="Frame Rate (FPS)", font=self.f_small, text_color=TEXT_SECONDARY
+        ).pack(anchor="w", pady=(0, 4))
+        self.fps_seg = ctk.CTkSegmentedButton(
+            fps_col,
+            values=["15", "30", "60"],
+            height=34,
+            corner_radius=8,
+            font=self.f_small,
+            fg_color=BG_SURFACE,
+            selected_color=ACCENT_BLUE,
+            selected_hover_color=ACCENT_BLUE_HOVER,
+            unselected_color=BG_SURFACE,
+            unselected_hover_color=BG_ELEVATED,
+        )
+        self.fps_seg.set("30")
+        self.fps_seg.pack(fill="x")
+
+        # Col 2: Quality slider
+        qual_col = ctk.CTkFrame(opts_grid, fg_color="transparent")
+        qual_col.grid(row=0, column=2, sticky="ew")
+        qual_hdr = ctk.CTkFrame(qual_col, fg_color="transparent")
+        qual_hdr.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(
+            qual_hdr, text="JPEG Quality", font=self.f_small, text_color=TEXT_SECONDARY
+        ).pack(side="left")
+        self.lbl_qual_val = ctk.CTkLabel(
+            qual_hdr,
+            text="80%",
+            font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
+            text_color=TEXT_PRIMARY,
+        )
+        self.lbl_qual_val.pack(side="right")
+
+        self.qual_slider = ctk.CTkSlider(
+            qual_col,
+            from_=40,
+            to=95,
+            number_of_steps=11,
+            height=18,
+            progress_color=ACCENT_BLUE,
+            button_color=TEXT_PRIMARY,
+            button_hover_color="#cbd5e1",
+            fg_color=BG_SURFACE,
+            command=self._on_quality_change,
+        )
+        self.qual_slider.set(80)
+        self.qual_slider.pack(fill="x", pady=(6, 0))
+
+        # Card 4: Connected Clients
+        clients_card = self._make_card(parent, "Active Sessions")
+        clients_card.pack(fill="both", expand=True, pady=(0, 12))
+
+        self.clients_count_lbl = ctk.CTkLabel(
+            clients_card.winfo_children()[0],
+            text="0 connected",
+            font=self.f_caption,
+            text_color=TEXT_MUTED,
+        )
+        self.clients_count_lbl.pack(side="right")
+
+        self.clients_list = ctk.CTkScrollableFrame(
+            clients_card,
+            fg_color=BG_SURFACE,
+            corner_radius=10,
+            height=96,
+            scrollbar_button_color=BG_ELEVATED,
+            scrollbar_button_hover_color=BORDER_STRONG,
+        )
+        self.clients_list.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        self._render_connected_clients([])
+
+        # Primary Host Action Button
+        self.btn_server_toggle = ctk.CTkButton(
             parent,
-            text=" ⚙️ Streaming Settings ",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-            bd=1,
-            relief=tk.SOLID,
-            padx=12,
-            pady=8,
-        )
-        opts_box.pack(fill=tk.X, pady=(0, 10))
-
-        opts_row = tk.Frame(opts_box, bg=COLOR_BG_CARD)
-        opts_row.pack(fill=tk.X)
-
-        tk.Label(opts_row, text="Port:", font=(FONT_FAMILY, 9), bg=COLOR_BG_CARD, fg=COLOR_TEXT_MUTED).pack(side=tk.LEFT, padx=(0, 4))
-        self.port_var = tk.StringVar(value="8765")
-        port_entry = tk.Entry(
-            opts_row,
-            textvariable=self.port_var,
-            width=6,
-            bg=COLOR_INPUT_BG,
-            fg=COLOR_INPUT_FG,
-            insertbackground="#000000",
-            relief=tk.SOLID,
-            bd=1,
-        )
-        port_entry.pack(side=tk.LEFT, padx=(0, 16), ipady=2)
-
-        tk.Label(opts_row, text="FPS:", font=(FONT_FAMILY, 9), bg=COLOR_BG_CARD, fg=COLOR_TEXT_MUTED).pack(side=tk.LEFT, padx=(0, 4))
-        self.fps_var = tk.StringVar(value="30")
-        fps_combo = ttk.Combobox(opts_row, textvariable=self.fps_var, values=["15", "30", "60"], width=4, state="readonly")
-        fps_combo.pack(side=tk.LEFT, padx=(0, 16))
-
-        tk.Label(opts_row, text="Quality:", font=(FONT_FAMILY, 9), bg=COLOR_BG_CARD, fg=COLOR_TEXT_MUTED).pack(side=tk.LEFT, padx=(0, 4))
-        self.qual_var = tk.StringVar(value="80")
-        qual_combo = ttk.Combobox(opts_row, textvariable=self.qual_var, values=["60", "75", "80", "90"], width=4, state="readonly")
-        qual_combo.pack(side=tk.LEFT)
-
-        # Start / Stop Toggle Button
-        self.btn_server_toggle = tk.Button(
-            parent,
-            text="Start Sharing",
-            font=(FONT_FAMILY, 12, "bold"),
-            bg=COLOR_BTN_BLUE,
-            fg="#ffffff",
-            relief=tk.FLAT,
-            height=2,
-            cursor="hand2",
+            text="Start Sharing This Screen",
+            height=48,
+            corner_radius=12,
+            font=self.f_cta,
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#ffffff",
             command=self._toggle_server,
         )
-        self.btn_server_toggle.pack(fill=tk.X, pady=(4, 6))
+        self.btn_server_toggle.pack(fill="x")
 
-        # Bottom Switcher
-        btn_goto_client = tk.Button(
-            parent,
-            text="👉 Want to control another computer instead? Switch to Client Mode ➔",
-            font=(FONT_FAMILY, 9),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT_MUTED,
-            relief=tk.FLAT,
-            pady=6,
-            command=self._switch_to_client,
+    # ------------------------------------------------------------------
+    # Client View (Control Remote PC)
+    # ------------------------------------------------------------------
+    def _build_client_view(self, parent: ctk.CTkFrame) -> None:
+        # Card 1: Quick Connect
+        conn_card = self._make_card(
+            parent, "Connect to Remote Desk", "Press Enter to connect"
         )
-        btn_goto_client.pack(fill=tk.X)
+        conn_card.pack(fill="x", pady=(0, 10))
 
-    def _build_client_view(self, parent: tk.Frame):
-        desc = tk.Label(
-            parent,
-            text="Connect to a remote computer to view and control its desktop.",
-            font=(FONT_FAMILY, 10),
-            bg=COLOR_BG_ROOT,
-            fg=COLOR_TEXT_MUTED,
+        form = ctk.CTkFrame(conn_card, fg_color="transparent")
+        form.pack(fill="x", padx=16, pady=(2, 14))
+
+        ctk.CTkLabel(
+            form, text="Remote Address", font=self.f_small, text_color=TEXT_SECONDARY
+        ).pack(anchor="w", pady=(0, 4))
+
+        self.remote_entry = ctk.CTkEntry(
+            form,
+            placeholder_text="192.168.1.50:8765  or  ws://10.0.0.12:8765",
+            height=40,
+            corner_radius=9,
+            font=self.f_mono,
+            fg_color=BG_SURFACE,
+            border_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+            placeholder_text_color=TEXT_MUTED,
         )
-        desc.pack(anchor=tk.W, pady=(0, 8))
+        self.remote_entry.pack(fill="x", pady=(0, 10))
+        self.remote_entry.bind("<Return>", lambda _e: self._connect_client())
 
-        # Target Address Box
-        target_box = tk.LabelFrame(
-            parent,
-            text=" 🖥️ Remote Computer Address ",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-            bd=1,
-            relief=tk.SOLID,
-            padx=12,
-            pady=8,
+        ctk.CTkLabel(
+            form,
+            text="Password / PIN (if protected)",
+            font=self.f_small,
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", pady=(0, 4))
+
+        pass_row = ctk.CTkFrame(form, fg_color="transparent")
+        pass_row.pack(fill="x", pady=(0, 12))
+
+        self.client_pass_entry = ctk.CTkEntry(
+            pass_row,
+            placeholder_text="Leave blank if host is open",
+            show="•",
+            height=38,
+            corner_radius=9,
+            font=self.f_mono,
+            fg_color=BG_SURFACE,
+            border_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+            placeholder_text_color=TEXT_MUTED,
         )
-        target_box.pack(fill=tk.X, pady=(0, 8))
-
-        self.remote_addr_var = tk.StringVar(value="")
-        self.remote_entry = tk.Entry(
-            target_box,
-            textvariable=self.remote_addr_var,
-            font=(FONT_MONO, 11),
-            bg=COLOR_INPUT_BG,
-            fg=COLOR_INPUT_FG,
-            insertbackground="#000000",
-            relief=tk.SOLID,
-            bd=1,
-        )
-        self.remote_entry.pack(fill=tk.X, pady=(0, 4), ipady=3)
-
-        tk.Label(
-            target_box,
-            text="Example: 192.168.1.50:8765  or  ws://10.0.0.12:8765",
-            font=(FONT_FAMILY, 8),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT_MUTED,
-        ).pack(anchor=tk.W)
-
-        # Client Password Box
-        client_sec_box = tk.LabelFrame(
-            parent,
-            text=" 🔒 Password (if remote host is protected) ",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-            bd=1,
-            relief=tk.SOLID,
-            padx=12,
-            pady=8,
-        )
-        client_sec_box.pack(fill=tk.X, pady=(0, 8))
-
-        csec_row = tk.Frame(client_sec_box, bg=COLOR_BG_CARD)
-        csec_row.pack(fill=tk.X)
-
-        tk.Label(
-            csec_row,
-            text="Password / PIN:",
-            font=(FONT_FAMILY, 10, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        self.client_pass_var = tk.StringVar(value="")
-        self.client_pass_entry = tk.Entry(
-            csec_row,
-            textvariable=self.client_pass_var,
-            show="*",
-            font=(FONT_MONO, 11),
-            bg=COLOR_INPUT_BG,
-            fg=COLOR_INPUT_FG,
-            insertbackground="#000000",
-            relief=tk.SOLID,
-            bd=1,
-            width=16,
-        )
-        self.client_pass_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
+        self.client_pass_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.client_pass_entry.bind("<Return>", lambda _e: self._connect_client())
 
         self.client_show_pass = False
-
-        def toggle_client_pass():
-            self.client_show_pass = not self.client_show_pass
-            self.client_pass_entry.config(show="" if self.client_show_pass else "*")
-            btn_show_client.config(text="Hide" if self.client_show_pass else "Show")
-
-        btn_show_client = tk.Button(
-            csec_row,
+        self.btn_client_eye = ctk.CTkButton(
+            pass_row,
             text="Show",
-            width=5,
-            bg=COLOR_BTN_SEC,
-            fg=COLOR_TEXT,
-            relief=tk.FLAT,
-            command=toggle_client_pass,
+            width=64,
+            height=38,
+            corner_radius=9,
+            font=self.f_small,
+            fg_color=BG_ELEVATED,
+            hover_color=BORDER_STRONG,
+            text_color=TEXT_PRIMARY,
+            command=self._toggle_client_pass,
         )
-        btn_show_client.pack(side=tk.RIGHT)
+        self.btn_client_eye.pack(side="right")
 
-        # Discovered Computers Box
-        disc_frame = tk.LabelFrame(
-            parent,
-            text=" 🔍 Discovered Desks on Local Network (Click to select) ",
-            font=(FONT_FAMILY, 9, "bold"),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT,
-            bd=1,
-            relief=tk.SOLID,
-            padx=8,
-            pady=6,
-        )
-        disc_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-
-        columns = ("name", "address", "security")
-        self.disc_tree = ttk.Treeview(
-            disc_frame,
-            columns=columns,
-            show="headings",
-            height=4,
-            selectmode="browse",
-            style="Discovered.Treeview",
-        )
-        self.disc_tree.heading("name", text="Device Name")
-        self.disc_tree.heading("address", text="IP Address")
-        self.disc_tree.heading("security", text="Protection")
-
-        self.disc_tree.column("name", width=170)
-        self.disc_tree.column("address", width=190)
-        self.disc_tree.column("security", width=110)
-        self.disc_tree.pack(fill=tk.BOTH, expand=True)
-
-        self.disc_tree.bind("<<TreeviewSelect>>", self._on_select_discovered)
-        self.disc_tree.bind("<Double-1>", self._on_double_click_discovered)
-
-        # Connect Button
-        self.btn_connect = tk.Button(
-            parent,
+        self.btn_connect = ctk.CTkButton(
+            form,
             text="Connect to Remote Computer",
-            font=(FONT_FAMILY, 12, "bold"),
-            bg=COLOR_BTN_GREEN,
-            fg="#ffffff",
-            relief=tk.FLAT,
-            height=2,
-            cursor="hand2",
+            height=44,
+            corner_radius=11,
+            font=self.f_cta,
+            fg_color=ACCENT_GREEN,
+            hover_color=ACCENT_GREEN_HOVER,
+            text_color="#ffffff",
             command=self._connect_client,
         )
-        self.btn_connect.pack(fill=tk.X, pady=(2, 6))
+        self.btn_connect.pack(fill="x")
 
-        # Bottom Switcher
-        btn_goto_share = tk.Button(
-            parent,
-            text="⬅ Want to share this screen instead? Switch to Host Mode",
-            font=(FONT_FAMILY, 9),
-            bg=COLOR_BG_CARD,
-            fg=COLOR_TEXT_MUTED,
-            relief=tk.FLAT,
-            pady=6,
-            command=self._switch_to_share,
+        # Card 2: Recent Connections
+        self.recent_card = self._make_card(parent, "Recent Connections")
+        self.recent_card.pack(fill="x", pady=(0, 10))
+
+        self.recent_row = ctk.CTkFrame(self.recent_card, fg_color="transparent")
+        self.recent_row.pack(fill="x", padx=16, pady=(0, 12))
+        self._render_recent_chips()
+
+        # Card 3: Nearby Desks (LAN Discovery)
+        disc_card = self._make_card(parent, "Nearby Desks on Local Network")
+        disc_card.pack(fill="both", expand=True)
+
+        self.disc_badge = ctk.CTkLabel(
+            disc_card.winfo_children()[0],
+            text="● Scanning LAN • 0 found",
+            font=self.f_caption,
+            text_color=ACCENT_GREEN,
         )
-        btn_goto_share.pack(fill=tk.X)
+        self.disc_badge.pack(side="right")
 
-    def _on_select_discovered(self, event):
-        sel = self.disc_tree.selection()
-        if not sel:
+        self.disc_scroll = ctk.CTkScrollableFrame(
+            disc_card,
+            fg_color=BG_SURFACE,
+            corner_radius=10,
+            scrollbar_button_color=BG_ELEVATED,
+            scrollbar_button_hover_color=BORDER_STRONG,
+        )
+        self.disc_scroll.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        self._render_discovered_devices([])
+
+    # ------------------------------------------------------------------
+    # UI Interactions & Helpers
+    # ------------------------------------------------------------------
+    def _on_mode_change(self, value: str) -> None:
+        if "Host" in value:
+            self.host_view.tkraise()
+        else:
+            self.client_view.tkraise()
+            self.remote_entry.focus_set()
+
+    def _on_ip_selected(self, ip: str) -> None:
+        self.selected_ip = ip
+        self._update_address_preview()
+
+    def _refresh_ips(self) -> None:
+        ips = get_local_ips() or ["127.0.0.1"]
+        self.local_ips = ips
+        if self.selected_ip not in ips:
+            self.selected_ip = ips[0]
+        self.ip_menu.configure(values=ips)
+        self.ip_menu.set(self.selected_ip)
+        self._update_address_preview()
+        self._set_status(f"Detected {len(ips)} local IP address(es).")
+
+    def _update_address_preview(self) -> None:
+        port = self.port_entry.get().strip() or "8765"
+        self.lbl_address.configure(text=f"{self.selected_ip}:{port}")
+
+    def _on_quality_change(self, val: float) -> None:
+        self.lbl_qual_val.configure(text=f"{int(round(val))}%")
+
+    def _toggle_host_pass(self) -> None:
+        self.host_show_pass = not self.host_show_pass
+        self.host_pass_entry.configure(show="" if self.host_show_pass else "•")
+        self.btn_host_eye.configure(text="Hide" if self.host_show_pass else "Show")
+
+    def _toggle_client_pass(self) -> None:
+        self.client_show_pass = not self.client_show_pass
+        self.client_pass_entry.configure(show="" if self.client_show_pass else "•")
+        self.btn_client_eye.configure(text="Hide" if self.client_show_pass else "Show")
+
+    def _generate_pin(self) -> None:
+        if self.server_running:
             return
-        item = self.disc_tree.item(sel[0])
-        values = item.get("values", [])
-        if len(values) >= 2:
-            self.remote_addr_var.set(str(values[1]))
+        pin = f"{random.randint(100000, 999999)}"
+        self.host_pass_entry.delete(0, "end")
+        self.host_pass_entry.insert(0, pin)
+        self.host_show_pass = True
+        self.host_pass_entry.configure(show="")
+        self.btn_host_eye.configure(text="Hide")
+        self._update_security_badge()
+        self._set_status(f"Generated 6-digit PIN: {pin}")
 
-    def _on_double_click_discovered(self, event):
-        self._on_select_discovered(event)
-        self._connect_client()
+    def _update_security_badge(self) -> None:
+        pw = self.host_pass_entry.get().strip()
+        if pw:
+            self.lbl_sec_badge.configure(
+                text=f"● Protected — password/PIN required ({len(pw)} chars)",
+                text_color=ACCENT_GREEN,
+            )
+            self.btn_copy_pin.pack(side="right")
+        else:
+            self.lbl_sec_badge.configure(
+                text="● Open access — anyone on your network can connect",
+                text_color=ACCENT_AMBER,
+            )
+            self.btn_copy_pin.pack_forget()
 
-    def _on_discovered_devices(self, devices: list[dict]):
-        def update():
-            selected_addr = self.remote_addr_var.get()
-            self.disc_tree.delete(*self.disc_tree.get_children())
-            for dev in devices:
-                sec = "Protected" if dev.get("protected") else "Open"
-                addr = f"{dev['ip']}:{dev['port']}"
-                item_id = self.disc_tree.insert("", tk.END, values=(dev["name"], addr, sec))
-                if addr == selected_addr:
-                    self.disc_tree.selection_set(item_id)
+    def _copy_address(self) -> None:
+        val = self.lbl_address.cget("text")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(val)
+        self._set_status(f"Copied '{val}' to clipboard.")
+        self._flash_button(self.btn_copy_addr, "✓ Copied!", "Copy Address")
+
+    def _copy_pin(self) -> None:
+        val = self.host_pass_entry.get().strip()
+        if not val:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(val)
+        self._set_status("Copied password/PIN to clipboard.")
+        self._flash_button(self.btn_copy_pin, "✓ Copied", "Copy PIN", base_bg=BG_SURFACE)
+
+    def _flash_button(
+        self,
+        btn: ctk.CTkButton,
+        temp_text: str,
+        orig_text: str,
+        base_bg: str = BG_ELEVATED,
+    ) -> None:
+        btn.configure(text=temp_text, fg_color=ACCENT_GREEN, hover_color=ACCENT_GREEN)
+
+        def reset():
+            try:
+                btn.configure(
+                    text=orig_text, fg_color=base_bg, hover_color=BORDER_STRONG
+                )
+            except Exception:
+                pass
+
+        self.root.after(1500, reset)
+
+    def _set_status(self, msg: str) -> None:
         try:
-            self.root.after(0, update)
+            self.footer_status.configure(text=msg)
         except Exception:
             pass
 
-    def _copy_address(self):
-        val = self.addr_var.get()
-        self.root.clipboard_clear()
-        self.root.clipboard_append(val)
-        self.status_var.set(f"Copied '{val}' to clipboard.")
+    def _set_host_inputs_state(self, state: str) -> None:
+        self.port_entry.configure(state=state)
+        self.host_pass_entry.configure(state=state)
+        self.btn_gen_pin.configure(state=state)
+        self.fps_seg.configure(state=state)
+        self.qual_slider.configure(state=state)
 
-    def _toggle_server(self):
+    # ------------------------------------------------------------------
+    # Server Lifecycle & Live Polling
+    # ------------------------------------------------------------------
+    def _toggle_server(self) -> None:
         if not self.server_running:
             self._start_server()
         else:
             self._stop_server()
 
-    def _start_server(self):
+    def _start_server(self) -> None:
         try:
-            port = int(self.port_var.get().strip())
-            fps = int(self.fps_var.get().strip())
-            quality = int(self.qual_var.get().strip())
+            port = int(self.port_entry.get().strip())
+            if not (1 <= port <= 65535):
+                raise ValueError
+            fps = int(self.fps_seg.get())
+            quality = int(round(self.qual_slider.get()))
         except ValueError:
-            messagebox.showerror("Invalid Input", "Please enter valid numeric values for Port, FPS and Quality.")
+            messagebox.showerror(
+                "Invalid Settings",
+                "Please enter a valid port number (1-65535).",
+            )
             return
 
-        password = self.host_pass_var.get().strip()
-        cfg = Config(host="0.0.0.0", port=port, fps=fps, quality=quality, password=password)
+        password = self.host_pass_entry.get().strip()
+        cfg = Config(
+            host="0.0.0.0",
+            port=port,
+            fps=fps,
+            quality=quality,
+            password=password,
+            name=self.hostname,
+        )
         capture = Capture(fps=fps, quality=quality)
         injector = Injector()
         self.server = DeskServer(cfg, capture, injector)
 
-        primary_ip = self.local_ips[0] if self.local_ips else "127.0.0.1"
-        self.addr_var.set(f"{primary_ip}:{port}")
-
+        self._update_address_preview()
         self.server_running = True
-        self.btn_server_toggle.config(
+        self.server_started_at = time.time()
+        self._last_clients_sig = []
+
+        self._set_host_inputs_state("disabled")
+        self.btn_server_toggle.configure(
             text="Stop Sharing",
-            bg=COLOR_BTN_RED,
+            fg_color=ACCENT_RED,
+            hover_color=ACCENT_RED_HOVER,
         )
-        sec_msg = " [Password Protected]" if password else " [No Password]"
-        self.status_var.set(f"Server LISTENING on port {port}. Ready for connections.{sec_msg}")
+        self._update_header_pill()
+        self._render_connected_clients([])
+
+        sec_msg = "Password Protected" if password else "Open Access"
+        self._set_status(
+            f"Sharing on {self.selected_ip}:{port} ({fps} FPS, {quality}% quality, {sec_msg})"
+        )
 
         def run():
             self.server_loop = asyncio.new_event_loop()
@@ -675,49 +893,341 @@ class DeskLauncherApp:
             try:
                 self.server_loop.run_until_complete(self.server.run())
             except Exception as ex:
-                log.debug("Server stopped: %s", ex)
+                log.warning("Server error: %s", ex)
+                self.root.after(0, lambda err=str(ex): self._on_server_error(err))
             finally:
                 self.server_loop.close()
 
         self.server_thread = threading.Thread(target=run, daemon=True)
         self.server_thread.start()
 
-    def _stop_server(self):
-        self.status_var.set("Stopping server...")
-        if self.server:
-            asyncio.run_coroutine_threadsafe(self.server.stop(), self.server_loop)
-        self.server_running = False
-        self.btn_server_toggle.config(
-            text="Start Sharing",
-            bg=COLOR_BTN_BLUE,
-        )
-        self.status_var.set("Server stopped. Ready.")
+    def _on_server_error(self, err: str) -> None:
+        if self.server_running:
+            self.server_running = False
+            self._set_host_inputs_state("normal")
+            self.btn_server_toggle.configure(
+                text="Start Sharing This Screen",
+                fg_color=ACCENT_BLUE,
+                hover_color=ACCENT_BLUE_HOVER,
+            )
+            self._update_header_pill()
+            self._render_connected_clients([])
+            self._set_status(f"Server stopped: {err}")
+            messagebox.showerror("Host Error", f"Could not start server:\n{err}")
 
-    def _connect_client(self):
-        target = self.remote_addr_var.get().strip()
-        if not target:
-            messagebox.showwarning("Missing Address", "Please enter a remote address to connect to.")
+    def _stop_server(self) -> None:
+        self._set_status("Stopping server...")
+        if self.server and self.server_loop and self.server_loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self.server.stop(), self.server_loop)
+            except Exception:
+                pass
+        self.server_running = False
+        self.server = None
+        self._last_clients_sig = []
+
+        self._set_host_inputs_state("normal")
+        self.btn_server_toggle.configure(
+            text="Start Sharing This Screen",
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+        )
+        self._update_header_pill()
+        self._render_connected_clients([])
+        self._set_status("Sharing stopped. Ready.")
+
+    def _kick_client(self, conn_id: str) -> None:
+        if self.server and self.server_loop and self.server_loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self.server.disconnect_client(conn_id), self.server_loop
+            )
+            self._set_status(f"Disconnected client {conn_id}.")
+
+    def _schedule_poll(self) -> None:
+        self._poll_server_state()
+        self._poll_job = self.root.after(1000, self._schedule_poll)
+
+    def _poll_server_state(self) -> None:
+        if not self.server_running or not self.server:
+            return
+        clients = self.server.get_connected_clients()
+        self._update_header_pill(len(clients))
+        sig = [(c["id"], c["name"], c["address"], c["authenticated"]) for c in clients]
+        if sig != self._last_clients_sig:
+            self._last_clients_sig = sig
+            self._render_connected_clients(clients)
+
+    def _update_header_pill(self, client_count: int = 0) -> None:
+        if self.server_running:
+            up = _format_uptime(time.time() - self.server_started_at)
+            suffix = "client" if client_count == 1 else "clients"
+            self.status_pill.configure(fg_color=BADGE_LIVE_BG, border_color="#155e43")
+            self.status_dot.configure(text_color=ACCENT_GREEN)
+            self.status_pill_label.configure(
+                text=f"Sharing  •  {client_count} {suffix}  •  {up}",
+                text_color="#a7f3d0",
+            )
+        else:
+            self.status_pill.configure(
+                fg_color=BADGE_IDLE_BG, border_color=BORDER_SUBTLE
+            )
+            self.status_dot.configure(text_color=TEXT_MUTED)
+            self.status_pill_label.configure(
+                text="Host Offline", text_color=TEXT_SECONDARY
+            )
+
+    def _render_connected_clients(self, clients: list[dict]) -> None:
+        for child in self.clients_list.winfo_children():
+            child.destroy()
+
+        count = len(clients)
+        self.clients_count_lbl.configure(
+            text=f"{count} connected",
+            text_color=ACCENT_GREEN if count else TEXT_MUTED,
+        )
+
+        if not clients:
+            msg = (
+                f"Listening on port {self.port_entry.get().strip() or '8765'} — waiting for incoming connections..."
+                if self.server_running
+                else "Start sharing to accept remote connections on this computer."
+            )
+            ctk.CTkLabel(
+                self.clients_list,
+                text=msg,
+                font=self.f_small,
+                text_color=TEXT_MUTED,
+            ).pack(pady=24)
             return
 
-        if not target.startswith("ws://") and not target.startswith("wss://"):
-            if ":" in target:
-                target = f"ws://{target}"
-            else:
-                target = f"ws://{target}:8765"
+        for cli in clients:
+            row = ctk.CTkFrame(
+                self.clients_list,
+                fg_color=BG_CARD,
+                corner_radius=9,
+                border_width=1,
+                border_color=BORDER_SUBTLE,
+            )
+            row.pack(fill="x", pady=3, padx=2)
 
-        password = self.client_pass_var.get().strip()
-        self.status_var.set(f"Connecting to {target}...")
+            info = ctk.CTkFrame(row, fg_color="transparent")
+            info.pack(side="left", padx=12, pady=8)
+
+            ctk.CTkLabel(
+                info,
+                text=cli["name"],
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                text_color=TEXT_PRIMARY,
+            ).pack(side="left", padx=(0, 8))
+
+            ctk.CTkLabel(
+                info,
+                text=cli["address"],
+                font=self.f_mono_sm,
+                text_color=TEXT_SECONDARY,
+            ).pack(side="left")
+
+            ctk.CTkButton(
+                row,
+                text="Disconnect",
+                width=86,
+                height=26,
+                corner_radius=7,
+                font=self.f_caption,
+                fg_color=BG_ELEVATED,
+                hover_color=ACCENT_RED,
+                text_color=TEXT_PRIMARY,
+                command=lambda cid=cli["id"]: self._kick_client(cid),
+            ).pack(side="right", padx=10, pady=6)
+
+    # ------------------------------------------------------------------
+    # Client Actions, Recent History & LAN Discovery
+    # ------------------------------------------------------------------
+    def _render_recent_chips(self) -> None:
+        for child in self.recent_row.winfo_children():
+            child.destroy()
+
+        if not self.recent_hosts:
+            ctk.CTkLabel(
+                self.recent_row,
+                text="No recent connections yet.",
+                font=self.f_small,
+                text_color=TEXT_MUTED,
+            ).pack(anchor="w")
+            return
+
+        for addr in self.recent_hosts:
+            ctk.CTkButton(
+                self.recent_row,
+                text=addr,
+                height=28,
+                width=10,
+                corner_radius=8,
+                font=self.f_mono_sm,
+                fg_color=BG_SURFACE,
+                hover_color=BG_ELEVATED,
+                border_width=1,
+                border_color=BORDER_SUBTLE,
+                text_color=TEXT_PRIMARY,
+                command=lambda a=addr: self._select_address(a),
+            ).pack(side="left", padx=(0, 6))
+
+    def _remember_host(self, raw_addr: str) -> None:
+        clean = raw_addr.strip()
+        if not clean:
+            return
+        self.recent_hosts = [clean] + [x for x in self.recent_hosts if x != clean]
+        self.recent_hosts = self.recent_hosts[:MAX_RECENT]
+        _save_recent(self.recent_hosts)
+        self._render_recent_chips()
+
+    def _select_address(self, addr: str, protected: bool = False) -> None:
+        self.remote_entry.delete(0, "end")
+        self.remote_entry.insert(0, addr)
+        if protected:
+            self.client_pass_entry.focus_set()
+        self._set_status(f"Selected {addr}")
+
+    def _on_discovered_devices(self, devices: list[dict]) -> None:
+        sig = sorted(
+            (d.get("name", ""), d.get("ip", ""), d.get("port", 8765), bool(d.get("protected")))
+            for d in devices
+        )
+        if sig == self._last_discovered_sig:
+            return
+        self._last_discovered_sig = sig
+        try:
+            self.root.after(0, lambda devs=list(devices): self._render_discovered_devices(devs))
+        except Exception:
+            pass
+
+    def _render_discovered_devices(self, devices: list[dict]) -> None:
+        for child in self.disc_scroll.winfo_children():
+            child.destroy()
+
+        n = len(devices)
+        self.disc_badge.configure(text=f"● Scanning LAN  •  {n} found")
+
+        if not devices:
+            ctk.CTkLabel(
+                self.disc_scroll,
+                text="Searching for Desk hosts on your local network...\nHosts running on the same LAN will appear here automatically.",
+                font=self.f_small,
+                text_color=TEXT_MUTED,
+                justify="center",
+            ).pack(pady=36)
+            return
+
+        for dev in devices:
+            addr = f"{dev['ip']}:{dev['port']}"
+            protected = bool(dev.get("protected"))
+            name = str(dev.get("name") or dev["ip"])
+
+            row = ctk.CTkFrame(
+                self.disc_scroll,
+                fg_color=BG_CARD,
+                corner_radius=10,
+                border_width=1,
+                border_color=BORDER_SUBTLE,
+            )
+            row.pack(fill="x", pady=4, padx=2)
+
+            left = ctk.CTkFrame(row, fg_color="transparent")
+            left.pack(side="left", padx=12, pady=10, fill="x", expand=True)
+
+            top_line = ctk.CTkFrame(left, fg_color="transparent")
+            top_line.pack(anchor="w")
+
+            ctk.CTkLabel(
+                top_line,
+                text=name,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
+                text_color=TEXT_PRIMARY,
+            ).pack(side="left", padx=(0, 8))
+
+            sec_color = ACCENT_AMBER if protected else ACCENT_GREEN
+            sec_text = "Protected" if protected else "Open"
+            ctk.CTkLabel(
+                top_line,
+                text=f"● {sec_text}",
+                font=self.f_caption,
+                text_color=sec_color,
+            ).pack(side="left")
+
+            ctk.CTkLabel(
+                left,
+                text=addr,
+                font=self.f_mono_sm,
+                text_color=TEXT_SECONDARY,
+            ).pack(anchor="w")
+
+            btns = ctk.CTkFrame(row, fg_color="transparent")
+            btns.pack(side="right", padx=10, pady=8)
+
+            ctk.CTkButton(
+                btns,
+                text="Select",
+                width=64,
+                height=30,
+                corner_radius=8,
+                font=self.f_small,
+                fg_color=BG_ELEVATED,
+                hover_color=BORDER_STRONG,
+                text_color=TEXT_PRIMARY,
+                command=lambda a=addr, p=protected: self._select_address(a, p),
+            ).pack(side="left", padx=(0, 6))
+
+            ctk.CTkButton(
+                btns,
+                text="Connect",
+                width=78,
+                height=30,
+                corner_radius=8,
+                font=ctk.CTkFont(family=FONT_FAMILY, size=11, weight="bold"),
+                fg_color=ACCENT_GREEN,
+                hover_color=ACCENT_GREEN_HOVER,
+                text_color="#ffffff",
+                command=lambda a=addr: self._connect_to(a),
+            ).pack(side="left")
+
+    def _connect_to(self, addr: str) -> None:
+        self.remote_entry.delete(0, "end")
+        self.remote_entry.insert(0, addr)
+        self._connect_client()
+
+    def _connect_client(self) -> None:
+        raw_target = self.remote_entry.get().strip()
+        if not raw_target:
+            messagebox.showwarning(
+                "Missing Address",
+                "Please enter a remote address or select a discovered computer.",
+            )
+            self.remote_entry.focus_set()
+            return
+
+        self._remember_host(raw_target)
+
+        target = raw_target
+        if not target.startswith("ws://") and not target.startswith("wss://"):
+            target = f"ws://{target}" if ":" in target else f"ws://{target}:8765"
+
+        password = self.client_pass_entry.get().strip()
+        self._set_status(f"Connecting to {target}...")
 
         def launch_gui():
             cfg = Config()
             gui = GuiClient(cfg, target, password=password)
             gui.start()
-            self.root.after(0, lambda: self.status_var.set("Session ended."))
+            self.root.after(0, lambda: self._set_status("Remote session ended."))
 
-        t = threading.Thread(target=launch_gui, daemon=True)
-        t.start()
+        threading.Thread(target=launch_gui, daemon=True).start()
 
-    def _on_close(self):
+    def _on_close(self) -> None:
+        if self._poll_job:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except Exception:
+                pass
         if hasattr(self, "listener"):
             self.listener.stop()
         if self.server_running:
@@ -725,10 +1235,12 @@ class DeskLauncherApp:
         self.root.destroy()
 
 
-def start_gui():
+def start_gui() -> None:
     print(f"[Desk] Launching Desk GUI on {sys.platform}...")
-    root = tk.Tk()
-    app = DeskLauncherApp(root)
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+    root = ctk.CTk()
+    DeskLauncherApp(root)
     root.mainloop()
 
 
