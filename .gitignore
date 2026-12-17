@@ -19,6 +19,7 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+*.spec
 
 # Android / Gradle / Kotlin (android-xr)
 android-xr/local.properties
