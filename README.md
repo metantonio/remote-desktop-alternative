@@ -172,6 +172,33 @@ See [`android-xr/README.md`](android-xr/README.md) for additional details.
 
 ---
 
+## 🔒 Remote Access Outside Your Network with Tailscale (Recommended for Privacy)
+
+By default, **Nearby Desks** auto-discovery works on your local Wi-Fi/LAN, while the screen-sharing protocol runs over WebSockets (`ws://`). To connect securely from **outside your home or office network** (e.g., over 5G, travel Wi-Fi, or remotely from **XREAL Aura** / another PC) **without exposing any ports to the public internet**, use **[Tailscale](https://tailscale.com/)**:
+
+- **End-to-End Encryption (WireGuard)**: All video frames, mouse/keyboard events, and credentials are encrypted end-to-end inside your private Tailscale mesh network.
+- **No Port Forwarding Required**: Your PC is never exposed to the public internet, and connections work seamlessly even behind carrier-grade NAT (CGNAT) or restrictive firewalls.
+- **Zero Third-Party Relay of Unencrypted Traffic**: Direct peer-to-peer WireGuard tunnels keep latency low and your desktop completely private.
+
+### Setup Steps
+
+1. **Install Tailscale on both devices**:
+   - **Host (Windows/macOS/Linux PC)**: Download and sign in to [Tailscale](https://tailscale.com/download).
+   - **Client (another PC or Android XR / XREAL Aura)**: Install the Tailscale app and sign in with the **same Tailscale account**.
+2. **Start Desk on the Host PC**:
+   - Launch `Desk.exe` (or `start.bat`).
+   - In **This Desk Address → Network Interface**, select your Tailscale IP (it starts with `100.x.y.z`, e.g. `100.84.12.5`).
+   - Under **Security & Access**, click **Generate Password** (or set a strong custom password). Failed attempts from any IP are automatically blocked after **10 consecutive failures**.
+   - Click **Start Sharing This Screen**.
+3. **Connect from Anywhere**:
+   - On your remote PC or **Desk XR (XREAL Aura)**, ensure Tailscale is connected.
+   - Enter your Host's Tailscale address (`100.x.y.z:8765`) and password, then click **Connect**.
+   - *(Note: Auto-discovery UDP beacons do not cross Tailscale subnets, so enter the `100.x.y.z:8765` address manually — Desk saves it under **Recent Connections** for one-click reuse.)*
+
+> **Privacy Note:** Avoid exposing unencrypted `ws://` directly to the public internet via router port forwarding. Always use Tailscale (or another WireGuard VPN / TLS `wss://` tunnel) for remote connections outside your trusted LAN.
+
+---
+
 ## 🧪 Running Unit & Integration Tests
 
 To run the complete test suite:
