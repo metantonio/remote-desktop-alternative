@@ -31,10 +31,22 @@ object DeskProtocol {
     const val MONITORS: Byte = 0x0E
     const val FRAME_MON: Byte = 0x0F
     const val MOVE_MON: Byte = 0x10
+    const val SCROLL: Byte = 0x11
 
     const val MB_LEFT: Int = 0
     const val MB_RIGHT: Int = 1
     const val MB_MIDDLE: Int = 2
+
+    // Common Windows Virtual-Key codes for shortcuts & hardware keyboard mapping
+    const val VK_BACK: Int = 0x08
+    const val VK_TAB: Int = 0x09
+    const val VK_RETURN: Int = 0x0D
+    const val VK_ESCAPE: Int = 0x1B
+    const val VK_SPACE: Int = 0x20
+    const val VK_LWIN: Int = 0x5B
+    const val VK_LSHIFT: Int = 0xA0
+    const val VK_LCONTROL: Int = 0xA2
+    const val VK_LMENU: Int = 0xA4 // Left Alt
 
     data class MonitorInfo(
         val id: Int,
@@ -105,6 +117,13 @@ object DeskProtocol {
         buf.putInt(x)
         buf.putInt(y)
         return makeFrame(MOVE_MON, buf.array())
+    }
+
+    fun encScroll(dx: Int, dy: Int): ByteArray {
+        val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(dx)
+        buf.putInt(dy)
+        return makeFrame(SCROLL, buf.array())
     }
 
     fun encDown(button: Int): ByteArray {

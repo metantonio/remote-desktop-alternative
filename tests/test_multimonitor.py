@@ -57,9 +57,13 @@ class DualMonitorCapture:
 class RecordingInjector:
     def __init__(self):
         self.moves: list[tuple[int, int]] = []
+        self.scrolls: list[tuple[int, int]] = []
 
     def move(self, x, y):
         self.moves.append((x, y))
+
+    def scroll(self, dx, dy):
+        self.scrolls.append((dx, dy))
 
     def down(self, b): pass
     def up(self, b): pass
@@ -114,3 +118,12 @@ async def test_server_multimonitor_handshake_and_move_mapping():
     # Clicking center of monitor 1 (960, 540 in frame coords) -> 1920 + 1280 = 3200, 720
     await server.dispatch(("move_mon", (1, 960, 540)), conn=conn)
     assert inj.moves == [(3200, 720)]
+
+    # Scroll roundtrip + server dispatch
+    raw_scroll = protocol.enc_scroll(-120, 360)
+    frames, leftover = protocol.parse_frames(bytearray(raw_scroll))
+    assert leftover == b""
+    decoded_scroll = protocol.decode_frame(*frames[0])
+    assert decoded_scroll == ("scroll", (-120, 360))
+    await server.dispatch(decoded_scroll, conn=conn)
+    assert inj.scrolls == [(-120, 360)]

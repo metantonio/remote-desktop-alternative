@@ -28,7 +28,23 @@ VK = {
     "End": 0x23,
     "PageUp": 0x21,
     "PageDown": 0x22,
+    "Insert": 0x2D,
+    "CapsLock": 0x14,
+    "Shift": 0x10,
+    "LShift": 0xA0,
+    "RShift": 0xA1,
+    "Control": 0x11,
+    "LControl": 0xA2,
+    "RControl": 0xA3,
+    "Alt": 0x12,
+    "LAlt": 0xA4,
+    "RAlt": 0xA5,
+    "LWin": 0x5B,
+    "RWin": 0x5C,
+    "PrintScreen": 0x2C,
 }
+for i in range(1, 13):
+    VK[f"F{i}"] = 0x70 + (i - 1)
 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
     VK[c] = 0x41 + (ord(c) - ord('A'))
     VK[c.lower()] = 0x41 + (ord(c) - ord('A'))
@@ -68,6 +84,10 @@ class Injector:
         self.move(x, y)
         self.down(button)
         self.up(button)
+
+    def scroll(self, dx: int, dy: int):
+        if hasattr(self._impl, "scroll"):
+            self._impl.scroll(dx, dy)
 
     def _bname(self, b: int) -> str:
         return {0: "left", 1: "right", 2: "middle"}.get(b, "left")
@@ -142,8 +162,18 @@ class _SendInput:
     MOUSEEVENTF_RIGHTUP = 0x0010
     MOUSEEVENTF_MIDDLEDOWN = 0x0020
     MOUSEEVENTF_MIDDLEUP = 0x0040
+    MOUSEEVENTF_WHEEL = 0x0800
+    MOUSEEVENTF_HWHEEL = 0x1000
     MOUSEEVENTF_VIRTUALDESK = 0x4000
     MOUSEEVENTF_ABSOLUTE = 0x8000
+
+    EXTENDED_VKS = {
+        0x21, 0x22, 0x23, 0x24,  # PageUp, PageDown, End, Home
+        0x25, 0x26, 0x27, 0x28,  # Left, Up, Right, Down
+        0x2D, 0x2E,              # Insert, Delete
+        0x5B, 0x5C,              # LWin, RWin
+        0xA3, 0xA5,              # RControl, RAlt
+    }
 
     KEYEVENTF_EXTENDEDKEY = 0x0001
     KEYEVENTF_KEYUP = 0x0002
@@ -195,21 +225,38 @@ class _SendInput:
         inp.u.mi.dwFlags = flags
         self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
+    def scroll(self, dx: int, dy: int):
+        if dy:
+            inp = _INPUT(type=self.INPUT_MOUSE)
+            inp.u.mi.mouseData = ctypes.c_uint32(int(dy)).value
+            inp.u.mi.dwFlags = self.MOUSEEVENTF_WHEEL
+            self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+        if dx:
+            inp = _INPUT(type=self.INPUT_MOUSE)
+            inp.u.mi.mouseData = ctypes.c_uint32(int(dx)).value
+            inp.u.mi.dwFlags = self.MOUSEEVENTF_HWHEEL
+            self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
     def key(self, vk: int, state: int):
+        code = vk & 0xFFFF
         flags = 0 if state else self.KEYEVENTF_KEYUP
+        if code in self.EXTENDED_VKS:
+            flags |= self.KEYEVENTF_EXTENDEDKEY
         inp = _INPUT(type=self.INPUT_KEYBOARD)
-        inp.u.ki.wVk = vk & 0xFFFF
+        inp.u.ki.wVk = code
         inp.u.ki.dwFlags = flags
         self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
     def text(self, s: str):
         for ch in s:
-            vk = VK.get(ch)
-            if vk is not None:
-                self.key(vk, 1)
-                self.key(vk, 0)
+            if ch in ("\n", "\r"):
+                self.key(0x0D, 1)
+                self.key(0x0D, 0)
+            elif ch == "\t":
+                self.key(0x09, 1)
+                self.key(0x09, 0)
             else:
-                # Unicode SendInput
+                # Unicode SendInput preserves exact case, symbols, and international characters
                 code = ord(ch)
                 inp = _INPUT(type=self.INPUT_KEYBOARD)
                 inp.u.ki.wScan = code
@@ -244,6 +291,15 @@ class _Pynput:
         btn = self._Button.left if bname == "left" else (
             self._Button.right if bname == "right" else self._Button.middle)
         self._m.release(btn)
+
+    def scroll(self, dx: int, dy: int):
+        sx = int(round(dx / 120.0)) if dx else 0
+        sy = int(round(dy / 120.0)) if dy else 0
+        if sx == 0 and dx:
+            sx = 1 if dx > 0 else -1
+        if sy == 0 and dy:
+            sy = 1 if dy > 0 else -1
+        self._m.scroll(sx, sy)
 
     def key(self, vk: int, state: int):
         try:

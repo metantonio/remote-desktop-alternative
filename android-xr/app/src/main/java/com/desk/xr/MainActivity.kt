@@ -1,6 +1,7 @@
 package com.desk.xr
 
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -48,12 +49,15 @@ import androidx.xr.compose.unit.DpVolumeOffset
 import com.desk.xr.network.ConnectionState
 import com.desk.xr.network.DeskClient
 import com.desk.xr.network.LanDiscovery
+import com.desk.xr.protocol.DeskProtocol
 import com.desk.xr.ui.ConnectionPanel
 import com.desk.xr.ui.MonitorPanelContent
 
 class MainActivity : ComponentActivity() {
     private val deskClient = DeskClient()
     private val lanDiscovery = LanDiscovery()
+    @Volatile
+    private var inAppKeyboardOpen = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,9 +68,33 @@ class MainActivity : ComponentActivity() {
                 DeskXrRoot(
                     client = deskClient,
                     discovery = lanDiscovery,
+                    onKeyboardBarToggle = { open -> inAppKeyboardOpen = open },
                 )
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Forward Bluetooth / USB hardware keyboard directly to Windows when connected
+        if (!inAppKeyboardOpen && deskClient.connectionState.value is ConnectionState.Connected) {
+            val isDown = event.action == KeyEvent.ACTION_DOWN
+            val isUp = event.action == KeyEvent.ACTION_UP
+            if (isDown || isUp) {
+                val vk = androidKeyToWindowsVk(event.keyCode)
+                if (vk != null) {
+                    deskClient.sendKey(vk, isDown)
+                    return true
+                }
+                if (isDown && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+                    val uni = event.unicodeChar
+                    if (uni > 0 && uni != 0x0A) {
+                        deskClient.sendText(uni.toChar().toString())
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
@@ -76,10 +104,50 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun androidKeyToWindowsVk(keyCode: Int): Int? {
+    if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
+        return 0x41 + (keyCode - KeyEvent.KEYCODE_A)
+    }
+    if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+        return 0x30 + (keyCode - KeyEvent.KEYCODE_0)
+    }
+    if (keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) {
+        return 0x70 + (keyCode - KeyEvent.KEYCODE_F1)
+    }
+    return when (keyCode) {
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> DeskProtocol.VK_RETURN
+        KeyEvent.KEYCODE_DEL -> DeskProtocol.VK_BACK
+        KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
+        KeyEvent.KEYCODE_TAB -> DeskProtocol.VK_TAB
+        KeyEvent.KEYCODE_SPACE -> DeskProtocol.VK_SPACE
+        KeyEvent.KEYCODE_ESCAPE -> DeskProtocol.VK_ESCAPE
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+        KeyEvent.KEYCODE_DPAD_UP -> 0x26
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+        KeyEvent.KEYCODE_MOVE_HOME -> 0x24
+        KeyEvent.KEYCODE_MOVE_END -> 0x23
+        KeyEvent.KEYCODE_PAGE_UP -> 0x21
+        KeyEvent.KEYCODE_PAGE_DOWN -> 0x22
+        KeyEvent.KEYCODE_INSERT -> 0x2D
+        KeyEvent.KEYCODE_CAPS_LOCK -> 0x14
+        KeyEvent.KEYCODE_SHIFT_LEFT -> DeskProtocol.VK_LSHIFT
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1
+        KeyEvent.KEYCODE_CTRL_LEFT -> DeskProtocol.VK_LCONTROL
+        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3
+        KeyEvent.KEYCODE_ALT_LEFT -> DeskProtocol.VK_LMENU
+        KeyEvent.KEYCODE_ALT_RIGHT -> 0xA5
+        KeyEvent.KEYCODE_META_LEFT -> DeskProtocol.VK_LWIN
+        KeyEvent.KEYCODE_META_RIGHT -> 0x5C
+        else -> null
+    }
+}
+
 @Composable
 private fun DeskXrRoot(
     client: DeskClient,
     discovery: LanDiscovery,
+    onKeyboardBarToggle: (Boolean) -> Unit,
 ) {
     val connectionState by client.connectionState.collectAsState()
     val monitors by client.monitors.collectAsState()
@@ -89,6 +157,11 @@ private fun DeskXrRoot(
     val hiddenMonitors = remember { mutableStateMapOf<Int, Boolean>() }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
+
+    fun toggleKeyboardBar() {
+        showKeyboardBar = !showKeyboardBar
+        onKeyboardBarToggle(showKeyboardBar)
+    }
 
     // ------------------------------------------------------------------
     // 1. Android XR Full Space Mode (XREAL Aura Spatial Panels)
@@ -143,7 +216,7 @@ private fun DeskXrRoot(
                                     monitor = monitor,
                                     frameState = frames[monitor.id],
                                     client = client,
-                                    onOpenKeyboard = { showKeyboardBar = !showKeyboardBar },
+                                    onOpenKeyboard = { toggleKeyboardBar() },
                                 )
                             }
                         }
@@ -190,7 +263,7 @@ private fun DeskXrRoot(
                                     }
 
                                     Button(
-                                        onClick = { showKeyboardBar = !showKeyboardBar },
+                                        onClick = { toggleKeyboardBar() },
                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22293A)),
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
@@ -204,6 +277,47 @@ private fun DeskXrRoot(
                                     ) {
                                         Text("Disconnect", fontSize = 12.sp, color = Color.White)
                                     }
+                                }
+
+                                // Quick Windows shortcuts row for hands-free XR control
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val shortcutColors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF1E2536),
+                                        contentColor = Color(0xFFE2E8F0),
+                                    )
+                                    Button(
+                                        onClick = { client.sendKeyCombo(DeskProtocol.VK_LWIN) },
+                                        colors = shortcutColors,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) { Text("Win", fontSize = 11.sp) }
+                                    Button(
+                                        onClick = { client.sendKeyCombo(DeskProtocol.VK_LMENU, DeskProtocol.VK_TAB) },
+                                        colors = shortcutColors,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) { Text("Alt+Tab", fontSize = 11.sp) }
+                                    Button(
+                                        onClick = { client.sendKeyCombo(DeskProtocol.VK_LCONTROL, 0x43) },
+                                        colors = shortcutColors,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) { Text("Ctrl+C", fontSize = 11.sp) }
+                                    Button(
+                                        onClick = { client.sendKeyCombo(DeskProtocol.VK_LCONTROL, 0x56) },
+                                        colors = shortcutColors,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) { Text("Ctrl+V", fontSize = 11.sp) }
+                                    Button(
+                                        onClick = { client.sendKeyCombo(DeskProtocol.VK_ESCAPE) },
+                                        colors = shortcutColors,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) { Text("Esc", fontSize = 11.sp) }
+                                    Button(
+                                        onClick = { client.sendKeyCombo(DeskProtocol.VK_BACK) },
+                                        colors = shortcutColors,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) { Text("Bksp", fontSize = 11.sp) }
                                 }
 
                                 if (showKeyboardBar) {
@@ -308,7 +422,7 @@ private fun DeskXrRoot(
                             monitor = activeMon,
                             frameState = frames[activeMon.id],
                             client = client,
-                            onOpenKeyboard = { showKeyboardBar = !showKeyboardBar },
+                            onOpenKeyboard = { toggleKeyboardBar() },
                         )
                     }
                 }

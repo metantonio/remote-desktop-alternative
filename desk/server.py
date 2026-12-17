@@ -341,6 +341,9 @@ class DeskServer:
             await asyncio.to_thread(self.injector.down, data)
         elif kind == "up":
             await asyncio.to_thread(self.injector.up, data)
+        elif kind == "scroll":
+            dx, dy = data
+            await asyncio.to_thread(self.injector.scroll, dx, dy)
         elif kind == "key":
             vk, state = data
             await asyncio.to_thread(self.injector.key, vk, state)

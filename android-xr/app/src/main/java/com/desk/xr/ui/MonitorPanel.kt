@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -115,6 +116,26 @@ fun MonitorPanelContent(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
+                        onClick = { client.sendScroll(0, 360) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF22293A),
+                            contentColor = Color.White,
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(text = "▲", fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = { client.sendScroll(0, -360) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF22293A),
+                            contentColor = Color.White,
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(text = "▼", fontSize = 11.sp)
+                    }
+                    Button(
                         onClick = { rightClickMode = !rightClickMode },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (rightClickMode) Color(0xFFF59E0B) else Color(0xFF22293A),
@@ -140,12 +161,46 @@ fun MonitorPanelContent(
                 }
             }
 
-            // Live video canvas with pointer/pinch/trackpad forwarding
+            // Live video canvas with hover, scroll, and pointer/pinch/trackpad forwarding
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color(0xFF090B10))
                     .onSizeChanged { canvasSize = it }
+                    .pointerInput(monitor.id, frameState?.width, frameState?.height) {
+                        var lastHoverMs = 0L
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: continue
+                                when (event.type) {
+                                    PointerEventType.Move, PointerEventType.Enter -> {
+                                        // Track hand-ray / trackpad hover without clicking
+                                        if (!change.pressed) {
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastHoverMs >= 25L) {
+                                                lastHoverMs = now
+                                                mapOffsetToFrame(change.position)?.let { (rx, ry) ->
+                                                    client.sendMoveMonitor(monitor.id, rx, ry)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    PointerEventType.Scroll -> {
+                                        val delta = change.scrollDelta
+                                        val dx = (-delta.x * 120f).toInt()
+                                        val dy = (-delta.y * 120f).toInt()
+                                        if (dx != 0 || dy != 0) {
+                                            mapOffsetToFrame(change.position)?.let { (rx, ry) ->
+                                                client.sendMoveMonitor(monitor.id, rx, ry)
+                                            }
+                                            client.sendScroll(dx, dy)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .pointerInput(monitor.id, frameState?.width, frameState?.height, rightClickMode) {
                         detectTapGestures(
                             onTap = { pos ->

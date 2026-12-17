@@ -35,7 +35,35 @@ VK = {
     "end": 0x23,
     "pageup": 0x21,
     "pagedown": 0x22,
+    "page up": 0x21,
+    "page down": 0x22,
+    "insert": 0x2D,
+    "caps lock": 0x14,
+    "left shift": 0xA0,
+    "right shift": 0xA1,
+    "left ctrl": 0xA2,
+    "right ctrl": 0xA3,
+    "left alt": 0xA4,
+    "right alt": 0xA5,
+    "left meta": 0x5B,
+    "right meta": 0x5C,
+    "left super": 0x5B,
+    "right super": 0x5C,
+    "print screen": 0x2C,
+    "-": 0xBD,
+    "=": 0xBB,
+    "[": 0xDB,
+    "]": 0xDD,
+    "\\": 0xDC,
+    ";": 0xBA,
+    "'": 0xDE,
+    ",": 0xBC,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
 }
+for i in range(1, 13):
+    VK[f"f{i}"] = 0x70 + (i - 1)
 for c in "abcdefghijklmnopqrstuvwxyz":
     VK[c] = 0x41 + (ord(c) - ord('a'))
 for d in "0123456789":
@@ -172,6 +200,9 @@ class RemoteClient:
     async def send_up(self, b):
         await self.client.push_frame(protocol.enc_up(int(b)))
 
+    async def send_scroll(self, dx, dy):
+        await self.client.push_frame(protocol.enc_scroll(int(dx), int(dy)))
+
     async def send_key(self, vk, state):
         await self.client.push_frame(protocol.enc_key(int(vk), int(state)))
 
@@ -193,6 +224,10 @@ class RemoteClient:
     def send_up_sync(self, b):
         if self.loop and self.loop.is_running() and self._running:
             asyncio.run_coroutine_threadsafe(self.send_up(b), self.loop)
+
+    def send_scroll_sync(self, dx, dy):
+        if self.loop and self.loop.is_running() and self._running:
+            asyncio.run_coroutine_threadsafe(self.send_scroll(dx, dy), self.loop)
 
     def send_key_sync(self, vk, state):
         if self.loop and self.loop.is_running() and self._running:
@@ -318,6 +353,8 @@ class GuiClient:
                     rx, ry = coords
                     self.remote.send_move_sync(rx, ry)
                 self.remote.send_up_sync(mb_code)
+            elif e.type == pygame.MOUSEWHEEL:
+                self.remote.send_scroll_sync(int(e.x * 120), int(e.y * 120))
             elif e.type == pygame.MOUSEMOTION:
                 coords = self._local_to_remote(e.pos)
                 if coords:
@@ -330,16 +367,21 @@ class GuiClient:
                     else:
                         self._send_key(e.key, 1)
                 else:
-                    self._send_key(e.key, 1)
+                    mods = pygame.key.get_mods()
+                    has_cmd = bool(mods & (pygame.KMOD_CTRL | pygame.KMOD_ALT | pygame.KMOD_META))
+                    if not self._send_key(e.key, 1) and not has_cmd and getattr(e, "unicode", ""):
+                        self.remote.send_text_sync(e.unicode)
             elif e.type == pygame.KEYUP:
                 self._send_key(e.key, 0)
 
-    def _send_key(self, k, state):
+    def _send_key(self, k, state) -> bool:
         import pygame
         name = pygame.key.name(k).lower()
         vk = VK.get(name)
         if vk is not None:
             self.remote.send_key_sync(vk, state)
+            return True
+        return False
 
     def _local_to_remote(self, pos):
         rw, rh = self.remote.remote_w, self.remote.remote_h

@@ -62,6 +62,7 @@ LOG = 0x0D
 MONITORS = 0x0E   # JSON list of available monitors
 FRAME_MON = 0x0F  # Multi-monitor video frame (monitor_id + w + h + codec + flags + image)
 MOVE_MON = 0x10   # Mouse move scoped to a specific monitor (monitor_id + x + y)
+SCROLL = 0x11     # Mouse wheel scroll (dx, dy signed i32; 120 = 1 notch up/right)
 
 # ---- Codec (u8) for FRAME --------------------------------------------------
 CODEC_JPEG = 0
@@ -87,6 +88,7 @@ FRAME_NAMES = {
     MOVE: "MOVE", DOWN: "DOWN", UP: "UP", KEY: "KEY", TEXT: "TEXT",
     PING: "PING", PONG: "PONG", STOP: "STOP", LOG: "LOG",
     MONITORS: "MONITORS", FRAME_MON: "FRAME_MON", MOVE_MON: "MOVE_MON",
+    SCROLL: "SCROLL",
 }
 
 
@@ -282,6 +284,15 @@ def dec_move_mon(payload: bytes):
     return monitor_id, x, y
 
 
+def enc_scroll(dx: int, dy: int) -> bytes:
+    return make_frame(SCROLL, struct.pack("<ii", int(dx), int(dy)))
+
+
+def dec_scroll(payload: bytes):
+    dx, dy = struct.unpack("<ii", payload)
+    return dx, dy
+
+
 # ---------------------------------------------------------------------------
 # High-level dispatcher (server / client both use this)
 # ---------------------------------------------------------------------------
@@ -320,4 +331,6 @@ def decode_frame(ftype: int, payload: bytes):
         return ("frame_mon", dec_frame_mon(payload))
     if ftype == MOVE_MON:
         return ("move_mon", dec_move_mon(payload))
+    if ftype == SCROLL:
+        return ("scroll", dec_scroll(payload))
     raise FrameError("unknown frame type 0x%02x" % ftype)

@@ -74,19 +74,19 @@ class DeskClient {
 
         val request = Request.Builder().url(uri).build()
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
-                ws.send(DeskProtocol.encHello(password = password, multiMonitor = true).toByteString())
-                startHeartbeat(ws)
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(DeskProtocol.encHello(password = password, multiMonitor = true).toByteString())
+                startHeartbeat(webSocket)
             }
 
-            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val rawFrames = streamBuffer.feed(bytes.toByteArray())
                 for ((ftype, payload) in rawFrames) {
                     handleDecoded(DeskProtocol.decodeFrame(ftype, payload), uri)
                 }
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 stopHeartbeat()
                 if (_connectionState.value !is ConnectionState.Error) {
                     _connectionState.value = ConnectionState.Error(
@@ -95,7 +95,7 @@ class DeskClient {
                 }
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 stopHeartbeat()
                 if (_connectionState.value !is ConnectionState.Error) {
                     _connectionState.value = ConnectionState.Disconnected
@@ -192,6 +192,10 @@ class DeskClient {
         sendMouseUp(button)
     }
 
+    fun sendScroll(dx: Int, dy: Int) {
+        webSocket?.send(DeskProtocol.encScroll(dx, dy).toByteString())
+    }
+
     fun sendText(text: String) {
         if (text.isNotEmpty()) {
             webSocket?.send(DeskProtocol.encText(text).toByteString())
@@ -200,6 +204,11 @@ class DeskClient {
 
     fun sendKey(vk: Int, pressed: Boolean) {
         webSocket?.send(DeskProtocol.encKey(vk, if (pressed) 1 else 0).toByteString())
+    }
+
+    fun sendKeyCombo(vararg vks: Int) {
+        for (vk in vks) sendKey(vk, true)
+        for (vk in vks.reversed()) sendKey(vk, false)
     }
 
     fun disconnect() {
