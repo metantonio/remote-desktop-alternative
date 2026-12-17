@@ -251,6 +251,8 @@ class GuiClient:
         self.remote = RemoteClient(uri, password=password)
         self.running = True
         self._surface = None
+        self._pending_frame_bytes: Optional[bytes] = None
+        self._frame_lock = threading.Lock()
         self._size = (1280, 720)
         self.screen = None
         self._font = None
@@ -283,16 +285,12 @@ class GuiClient:
             self.remote.remote_w, self.remote.remote_h = w, h
             log.info("remote screen %d x %d", w, h)
         elif kind == "frame":
-            import io
-            import pygame
             w, h, codec, flags, img_bytes = data
-            try:
-                # Load directly from JPEG bytes to pygame surface
-                surf = pygame.image.load(io.BytesIO(img_bytes)).convert()
-                self._surface = surf
-                self.remote.remote_w, self.remote.remote_h = w, h
-            except Exception as ex:
-                log.debug("failed to decode frame into pygame surface: %s", ex)
+            # Decode on the main thread inside _draw() so SDL2/Cocoa surface
+            # operations never run off the main thread (required on macOS).
+            with self._frame_lock:
+                self._pending_frame_bytes = img_bytes
+            self.remote.remote_w, self.remote.remote_h = w, h
         elif kind == "log":
             log.info("remote log: %s", data)
 
@@ -362,7 +360,17 @@ class GuiClient:
         return rx, ry
 
     def _draw(self):
+        import io
         import pygame
+        with self._frame_lock:
+            pending = self._pending_frame_bytes
+            self._pending_frame_bytes = None
+        if pending is not None:
+            try:
+                self._surface = pygame.image.load(io.BytesIO(pending)).convert()
+            except Exception as ex:
+                log.debug("failed to decode frame into pygame surface: %s", ex)
+
         self.screen.fill((20, 20, 25))
         rw, rh = self.remote.remote_w, self.remote.remote_h
         sw, sh = self.screen.get_size()

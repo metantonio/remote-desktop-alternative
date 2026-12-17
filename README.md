@@ -52,6 +52,15 @@ pip install --upgrade pip
 pip install -e ".[gui,dev]"
 ```
 
+> **macOS note (blank GUI window fix):** Apple's pre-installed `/usr/bin/python3` (Xcode CLT Python 3.9) links against deprecated **Tcl/Tk 8.5.9**, which renders blank/empty Tkinter & CustomTkinter windows on modern macOS (Sonoma, Sequoia, Tahoe). Make sure `.venv` uses a Python build with **Tcl/Tk 8.6+ or 9.0** — for example:
+> - **Using `uv` (recommended, no sudo required):**
+>   ```bash
+>   uv python install 3.12 --managed-python
+>   uv venv --managed-python --python 3.12 --clear --seed .venv
+>   uv pip install --python .venv/bin/python -e ".[gui,dev]"
+>   ```
+> - **Or** install Python 3.12+ from [python.org](https://www.python.org/downloads/macos/) or via Homebrew (`brew install python@3.12 python-tk@3.12`).
+
 *(Note: On Python 3.14+, `pygame-ce` is automatically chosen for modern SDL2 support).*
 
 ---

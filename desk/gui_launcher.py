@@ -10,12 +10,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import socket
 import string
+import subprocess
 import sys
 import threading
 import time
+import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox
@@ -24,7 +27,6 @@ import customtkinter as ctk
 
 from .capture import Capture
 from .cli import get_local_ips
-from .client import GuiClient
 from .config import Config
 from .discovery import BeaconListener
 from .injector import Injector
@@ -271,29 +273,14 @@ class DeskLauncherApp:
         self.mode_switch.pack(fill="x")
         self.mode_switch.set("Share This PC (Host)")
 
-        # 3. Main Content Stack
-        self.content = ctk.CTkFrame(self.root, fg_color="transparent")
-        self.content.pack(fill="both", expand=True, padx=20, pady=(6, 10))
-        self.content.grid_rowconfigure(0, weight=1)
-        self.content.grid_columnconfigure(0, weight=1)
-
-        self.host_view = ctk.CTkFrame(self.content, fg_color="transparent")
-        self.host_view.grid(row=0, column=0, sticky="nsew")
-        self._build_host_view(self.host_view)
-
-        self.client_view = ctk.CTkFrame(self.content, fg_color="transparent")
-        self.client_view.grid(row=0, column=0, sticky="nsew")
-        self._build_client_view(self.client_view)
-
-        self.host_view.tkraise()
-
-        # 4. Footer Status Bar
-        ctk.CTkFrame(self.root, height=1, fg_color=BORDER_SUBTLE, corner_radius=0).pack(
-            fill="x", side="bottom"
-        )
+        # 3. Footer Status Bar (packed side="bottom" BEFORE main content so it is never clipped)
         footer = ctk.CTkFrame(self.root, fg_color=BG_HEADER, corner_radius=0, height=32)
         footer.pack(fill="x", side="bottom")
         footer.pack_propagate(False)
+
+        ctk.CTkFrame(self.root, height=1, fg_color=BORDER_SUBTLE, corner_radius=0).pack(
+            fill="x", side="bottom"
+        )
 
         self.footer_status = ctk.CTkLabel(
             footer,
@@ -313,6 +300,22 @@ class DeskLauncherApp:
             font=self.f_caption,
             text_color=TEXT_MUTED,
         ).pack(side="right", padx=18)
+
+        # 4. Main Content Stack
+        self.content = ctk.CTkFrame(self.root, fg_color="transparent")
+        self.content.pack(fill="both", expand=True, padx=20, pady=(6, 10))
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
+
+        self.host_view = ctk.CTkFrame(self.content, fg_color="transparent")
+        self.host_view.grid(row=0, column=0, sticky="nsew")
+        self._build_host_view(self.host_view)
+
+        self.client_view = ctk.CTkFrame(self.content, fg_color="transparent")
+        self.client_view.grid(row=0, column=0, sticky="nsew")
+        self._build_client_view(self.client_view)
+
+        self.host_view.tkraise()
 
     def _make_card(self, parent, title: str, subtitle: str | None = None) -> ctk.CTkFrame:
         card = ctk.CTkFrame(
@@ -595,6 +598,20 @@ class DeskLauncherApp:
         self.qual_slider.set(80)
         self.qual_slider.pack(fill="x", pady=(6, 0))
 
+        # Primary Host Action Button (packed side="bottom" BEFORE sessions_card so it never gets clipped)
+        self.btn_server_toggle = ctk.CTkButton(
+            parent,
+            text="Start Sharing This Screen",
+            height=48,
+            corner_radius=12,
+            font=self.f_cta,
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#ffffff",
+            command=self._toggle_server,
+        )
+        self.btn_server_toggle.pack(fill="x", side="bottom")
+
         # Card 4: Active Sessions & Blocked IPs
         sessions_card = ctk.CTkFrame(
             parent,
@@ -669,20 +686,6 @@ class DeskLauncherApp:
         self.clients_list.tkraise()
         self._render_connected_clients([])
         self._render_blocked_ips([])
-
-        # Primary Host Action Button
-        self.btn_server_toggle = ctk.CTkButton(
-            parent,
-            text="Start Sharing This Screen",
-            height=48,
-            corner_radius=12,
-            font=self.f_cta,
-            fg_color=ACCENT_BLUE,
-            hover_color=ACCENT_BLUE_HOVER,
-            text_color="#ffffff",
-            command=self._toggle_server,
-        )
-        self.btn_server_toggle.pack(fill="x")
 
     # ------------------------------------------------------------------
     # Client View (Control Remote PC)
@@ -1422,10 +1425,28 @@ class DeskLauncherApp:
         self._set_status(f"Connecting to {target}...")
 
         def launch_gui():
-            cfg = Config()
-            gui = GuiClient(cfg, target, password=password)
-            gui.start()
-            self.root.after(0, lambda: self._set_status("Remote session ended."))
+            # Launch the Pygame client in a dedicated process so SDL2/Cocoa runs
+            # on its own main thread (required on macOS and avoids Tk/SDL conflicts).
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "client", target]
+            else:
+                cmd = [sys.executable, "-m", "desk", "client", target]
+            env = os.environ.copy()
+            if password:
+                env["DESK_PASSWORD"] = password
+            else:
+                env.pop("DESK_PASSWORD", None)
+            try:
+                proc = subprocess.Popen(cmd, env=env)
+                proc.wait()
+                msg = "Remote session ended." if proc.returncode == 0 else f"Remote client exited (code {proc.returncode})."
+            except Exception as ex:
+                log.warning("Failed to launch remote client: %s", ex)
+                msg = f"Failed to start client: {ex}"
+            try:
+                self.root.after(0, lambda m=msg: self._set_status(m))
+            except Exception:
+                pass
 
         threading.Thread(target=launch_gui, daemon=True).start()
 
@@ -1442,12 +1463,41 @@ class DeskLauncherApp:
         self.root.destroy()
 
 
+def _check_macos_tk() -> None:
+    """Warn/fail fast on macOS when Python links against Apple's broken Tk 8.5."""
+    if sys.platform != "darwin" or os.environ.get("DESK_IGNORE_TK_CHECK") == "1":
+        return
+    if tk.TkVersion < 8.6:
+        msg = (
+            f"\n[Desk] ERROR: Python is using Apple's deprecated Tcl/Tk {tk.TkVersion}.\n"
+            "On modern macOS, Tk 8.5 renders completely blank/empty GUI windows.\n"
+            "Fix: recreate .venv with a Python build that bundles Tcl/Tk 8.6+ or 9.0:\n"
+            "  • Using uv (no sudo needed):\n"
+            "      uv python install 3.12 --managed-python\n"
+            "      uv venv --managed-python --python 3.12 --clear --seed .venv\n"
+            "      uv pip install --python .venv/bin/python -e '.[gui,dev]'\n"
+            "  • Or install Python 3.12+ from https://www.python.org/downloads/macos/\n"
+            "  • Or via Homebrew: brew install python@3.12 python-tk@3.12\n"
+            "(Set DESK_IGNORE_TK_CHECK=1 to bypass this check.)\n"
+        )
+        print(msg, file=sys.stderr)
+        sys.exit(1)
+
+
 def start_gui() -> None:
-    print(f"[Desk] Launching Desk GUI on {sys.platform}...")
+    _check_macos_tk()
+    print(f"[Desk] Launching Desk GUI on {sys.platform} (Tk {tk.TkVersion})...")
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("blue")
     root = ctk.CTk()
     DeskLauncherApp(root)
+    if sys.platform == "darwin":
+        # Ensure window appears in front of Terminal and flushes initial layout on macOS.
+        root.update_idletasks()
+        root.lift()
+        root.attributes("-topmost", True)
+        root.after(200, lambda: root.attributes("-topmost", False))
+        root.focus_force()
     root.mainloop()
 
 

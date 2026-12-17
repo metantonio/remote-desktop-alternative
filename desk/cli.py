@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import socket
 import sys
 
@@ -11,6 +12,8 @@ from .capture import Capture
 from .injector import Injector
 from .server import DeskServer
 from .client import RemoteClient, GuiClient
+
+log = logging.getLogger("desk.cli")
 
 
 def get_local_ips() -> list[str]:
@@ -91,7 +94,7 @@ def run_client(args):
             target = f"ws://{target}:8765"
 
     cfg = Config()
-    password = getattr(args, "password", "")
+    password = getattr(args, "password", "") or os.environ.get("DESK_PASSWORD", "")
 
     if args.headless:
         print(f"Connecting headless to {target}...")
