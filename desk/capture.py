@@ -68,6 +68,91 @@ class Capture:
         except Exception:
             return []
 
+    def list_monitors(self) -> list[dict]:
+        """Return metadata for all physical and virtual monitors."""
+        try:
+            m = self._get_mss()
+            mons = m.monitors[1:] if len(m.monitors) > 1 else m.monitors
+            result = []
+            for idx, mon in enumerate(mons):
+                left = int(mon.get("left", 0))
+                top = int(mon.get("top", 0))
+                width = int(mon.get("width", mon.get("w", 0)))
+                height = int(mon.get("height", mon.get("h", 0)))
+                result.append({
+                    "id": idx,
+                    "name": f"Display {idx + 1}",
+                    "left": left,
+                    "top": top,
+                    "width": width,
+                    "height": height,
+                    "primary": (left == 0 and top == 0) or idx == 0,
+                })
+            if result:
+                return result
+        except Exception as ex:
+            log.debug("list_monitors failed: %s", ex)
+        w, h = self.screen_size()
+        return [{
+            "id": 0,
+            "name": "Display 1",
+            "left": 0,
+            "top": 0,
+            "width": w,
+            "height": h,
+            "primary": True,
+        }]
+
+    def _encode_image(self, img: Image.Image) -> tuple[int, int, bytes]:
+        w, h = img.size
+        scale = 1.0
+        if w > self.max_width:
+            scale = self.max_width / float(w)
+        if h > self.max_height:
+            scale = min(scale, self.max_height / float(h))
+        if scale < 1.0:
+            nw = max(1, int(w * scale))
+            nh = max(1, int(h * scale))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            img = img.resize((nw, nh), resample)
+            w, h = nw, nh
+
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=self.quality, optimize=True)
+        return w, h, buf.getvalue()
+
+    def grab_monitor(self, monitor_index: int) -> tuple[int, int, bytes]:
+        """Capture a specific monitor by 0-based index."""
+        try:
+            m = self._get_mss()
+            mss_idx = monitor_index + 1
+            if 0 <= mss_idx < len(m.monitors):
+                mon = m.monitors[mss_idx]
+            else:
+                mon = m.monitors[1] if len(m.monitors) > 1 else m.monitors[0]
+            sct_img = m.grab(mon)
+            try:
+                img = Image.frombytes("RGB", sct_img.size, sct_img.rgb)
+            except Exception:
+                img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+            return self._encode_image(img)
+        except Exception as ex:
+            log.debug("grab_monitor(%d) failed: %s", monitor_index, ex)
+            return self.grab()
+
+    def grab_all(self, monitor_ids: list[int] | None = None) -> list[tuple[int, int, int, bytes]]:
+        """Capture multiple monitors in sequence and return [(id, w, h, jpeg_bytes), ...]."""
+        mons = self.list_monitors()
+        available_ids = [m["id"] for m in mons]
+        target_ids = [mid for mid in monitor_ids if mid in available_ids] if monitor_ids is not None else available_ids
+        if not target_ids:
+            target_ids = [0]
+        frames = []
+        for mid in target_ids:
+            w, h, jpeg = self.grab_monitor(mid)
+            frames.append((mid, w, h, jpeg))
+        return frames
+
     def grab_raw(self) -> Image.Image:
         """Return a PIL Image using mss or fallback to PIL ImageGrab."""
         # 1. Try mss
@@ -102,22 +187,4 @@ class Capture:
 
     def grab(self) -> tuple[int, int, bytes]:
         """Grab one frame, downscale to max_width/height, return (w, h, jpeg_bytes)."""
-        img = self.grab_raw()
-        w, h = img.size
-
-        # downscale if needed
-        scale = 1.0
-        if w > self.max_width:
-            scale = self.max_width / float(w)
-        if h > self.max_height:
-            scale = min(scale, self.max_height / float(h))
-        if scale < 1.0:
-            nw = max(1, int(w * scale))
-            nh = max(1, int(h * scale))
-            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-            img = img.resize((nw, nh), resample)
-            w, h = nw, nh
-
-        buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="JPEG", quality=self.quality, optimize=True)
-        return w, h, buf.getvalue()
+        return self._encode_image(self.grab_raw())

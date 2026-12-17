@@ -142,6 +142,7 @@ class _SendInput:
     MOUSEEVENTF_RIGHTUP = 0x0010
     MOUSEEVENTF_MIDDLEDOWN = 0x0020
     MOUSEEVENTF_MIDDLEUP = 0x0040
+    MOUSEEVENTF_VIRTUALDESK = 0x4000
     MOUSEEVENTF_ABSOLUTE = 0x8000
 
     KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -151,17 +152,27 @@ class _SendInput:
     def __init__(self):
         assert platform.system() == "Windows", "SendInput backend requires Windows"
         self._user32 = ctypes.windll.user32
-        # SM_CXSCREEN = 0, SM_CYSCREEN = 1
         self._width = max(1, self._user32.GetSystemMetrics(0))
         self._height = max(1, self._user32.GetSystemMetrics(1))
 
     def move(self, x: int, y: int):
-        dx = int(x * 65535 / self._width)
-        dy = int(y * 65535 / self._height)
+        # Query virtual desktop bounds dynamically so hot-plugged virtual monitors work immediately
+        vx = self._user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        vy = self._user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        vw = self._user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+        vh = self._user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            dx = int((x - vx) * 65535 / vw)
+            dy = int((y - vy) * 65535 / vh)
+            flags = self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE | self.MOUSEEVENTF_VIRTUALDESK
+        else:
+            dx = int(x * 65535 / self._width)
+            dy = int(y * 65535 / self._height)
+            flags = self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE
         inp = _INPUT(type=self.INPUT_MOUSE)
         inp.u.mi.dx = dx
         inp.u.mi.dy = dy
-        inp.u.mi.dwFlags = self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE
+        inp.u.mi.dwFlags = flags
         self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
     def down(self, bname: str):

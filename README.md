@@ -6,13 +6,14 @@ A self-contained remote desktop and screen-sharing system written in Python, mod
 
 ## 🚀 Key Features
 
-- **Real-Time Screen Streaming**: Accelerated native capture using `mss` (multi-monitor support, Windows per-monitor DPI awareness) with automatic fallback to `PIL.ImageGrab`.
-- **Native Input Injection**: Absolute mouse coordinates ($0$ to $65535$) and keyboard simulation via Win32 `SendInput` (supporting Unicode text, standard VK codes, and mouse buttons) with complete fallback to `pynput` on non-Windows platforms.
+- **Real-Time Multi-Monitor Screen Streaming**: Accelerated native capture using `mss` (multi-monitor & Windows virtual display support, per-monitor DPI awareness) with automatic fallback to `PIL.ImageGrab`. Streams multiple Windows displays in parallel to multi-monitor clients like Android XR.
+- **Native Input Injection**: Absolute virtual-desktop mouse coordinates (`MOUSEEVENTF_VIRTUALDESK`, $0$ to $65535$) and keyboard simulation via Win32 `SendInput` across all monitors, with complete fallback to `pynput` on non-Windows platforms.
 - **Local Network Auto-Discovery (Nearby Desks)**: Automatic host detection via lightweight UDP broadcast beacons (no IP typing or network scanning required).
-- **Optional Password Protection**: End-to-end access validation for secure port forwarding and LAN connections with built-in PIN generator.
-- **Interactive Graphical Launcher (Tkinter)**: Clean English graphical interface to easily switch between sharing your screen or controlling a remote PC.
+- **Strong Password Protection & IP Lockout**: Supports passwords with letters, numbers, symbols, and Unicode characters, includes a 12-character strong password generator, and **automatically blocks any IP after 10 consecutive failed attempts** (with live **Blocked IPs** view and one-click **Unblock** in the GUI).
+- **Modern Graphical Launcher (CustomTkinter)**: Sleek dark AnyDesk-inspired interface with network interface/IP selector, live uptime & active sessions (with per-client disconnect), recent connections history, and interactive Nearby Desks cards.
+- **Android XR / XREAL Aura Client (`android-xr/`)**: Native Kotlin + Jetpack Compose for XR spatial client that connects to your Windows PC over Wi-Fi and opens each Windows monitor in an independent, movable, resizable `SpatialPanel`.
 - **Remote Display Window (Pygame)**: Interactive, letterboxed/pillarboxed resizable display client with smooth rendering and thread-safe event forwarding.
-- **Batch Script Launchers**: Quick one-click execution via `start.bat` using the local virtual environment.
+- **Batch Script Launchers**: Quick one-click execution via `start.bat` / `start.sh` using the local virtual environment.
 - **Headless Mode**: Scriptable and automated testing without opening any GUI window.
 
 ---
@@ -139,6 +140,38 @@ While connected to a remote desktop:
 
 ---
 
+## 🥽 Android XR / XREAL Aura Client (Dual Spatial Desktops)
+
+The [`android-xr/`](android-xr/) directory contains a native **Android XR** client built with **Kotlin + Jetpack Compose for XR (`Subspace`, `SpatialPanel`, `Orbiter`)** so you can connect your **XREAL Aura** glasses to your Windows PC and place each Windows monitor in its own floating, movable, resizable spatial window.
+
+### 1. Prepare 2 Live Monitors on Windows
+Windows does not render inactive `Win + Tab` Virtual Desktops in parallel. To view **two live desktops simultaneously** in XREAL Aura:
+- Use 2 physical monitors, **or** install an open-source **Virtual Display Driver (IddCx)** on Windows and set **Settings → System → Display** to **Extend these displays**.
+- Run `start.bat` on your PC — **Stream Settings** will confirm `2 displays ready for Multi-Monitor / XR`. Click **Start Sharing This Screen**.
+
+### 2. Build the APK (Optional)
+```powershell
+cd android-xr
+.\gradlew.bat :app:assembleDebug
+```
+The debug APK is generated at `android-xr\app\build\outputs\apk\debug\app-debug.apk`.
+
+### 3. Install on XREAL Aura
+Connect your **XREAL Aura** compute puck via USB (with USB Debugging enabled) and install using the **Android CLI**:
+```powershell
+android install --apks c:\Repositorios\desk-reverse\android-xr\app\build\outputs\apk\debug\app-debug.apk
+```
+*(Alternatively, with `adb`: `adb install -r c:\Repositorios\desk-reverse\android-xr\app\build\outputs\apk\debug\app-debug.apk`.)*
+
+### 4. Connect from XREAL Aura
+1. Ensure your Windows PC and XREAL Aura compute puck are on the **same Wi-Fi network** (5 GHz / Wi-Fi 6 recommended).
+2. Open **Desk XR** on XREAL Aura, tap your PC under **Nearby Windows PCs** (or enter its `IP:8765` and password), and press **Connect & Open Spatial Monitors**.
+3. Each Windows monitor opens in its own independent `SpatialPanel`, with a bottom `Orbiter` bar to toggle displays, type text, or disconnect.
+
+See [`android-xr/README.md`](android-xr/README.md) for additional details.
+
+---
+
 ## 🧪 Running Unit & Integration Tests
 
 To run the complete test suite:
@@ -147,8 +180,9 @@ pytest
 ```
 
 The tests verify:
-- Binary protocol frame encoding, decoding, partial frames, and stream fragmentation.
+- Binary protocol frame encoding, decoding, partial frames, stream fragmentation, and multi-monitor frames (`MONITORS`, `FRAME_MON`, `MOVE_MON`).
 - Bidirectional client $\leftrightarrow$ server WebSocket communication over loopback.
-- Mouse movement, button clicks, keyboard presses, and text injection into fake injectors.
-- Video frame and screen dimension negotiation (`SCREEN` and `FRAME`).
+- Mouse movement (including multi-monitor virtual desktop mapping), button clicks, keyboard presses, and text injection into fake injectors.
+- Strong character/Unicode password authentication, automatic IP blocking after 10 consecutive failed attempts, and IP unblocking.
+- Video frame and screen dimension negotiation (`SCREEN`, `FRAME`, `MONITORS`, and `FRAME_MON`).
 - Command-line parsing and local IP discovery.

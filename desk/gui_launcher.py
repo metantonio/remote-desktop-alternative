@@ -505,7 +505,16 @@ class DeskLauncherApp:
         )
 
         # Card 3: Stream Settings
-        opts_card = self._make_card(parent, "Stream Settings")
+        try:
+            detected_mons = len(Capture().list_monitors())
+        except Exception:
+            detected_mons = 1
+        mon_label = (
+            f"{detected_mons} displays ready for Multi-Monitor / XR"
+            if detected_mons > 1
+            else "1 display detected (add a 2nd/virtual monitor for dual XR)"
+        )
+        opts_card = self._make_card(parent, "Stream Settings", mon_label)
         opts_card.pack(fill="x", pady=(0, 10))
 
         opts_grid = ctk.CTkFrame(opts_card, fg_color="transparent")

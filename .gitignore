@@ -19,3 +19,57 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+
+# Android / Gradle / Kotlin (android-xr)
+android-xr/local.properties
+android-xr/.gradle/
+android-xr/.kotlin/
+android-xr/.cxx/
+android-xr/build/
+android-xr/*/build/
+android-xr/captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.jks
+*.keystore
+
+# IDEs & Editors
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Android / Gradle / Kotlin (android-xr)
+android-xr/local.properties
+android-xr/.gradle/
+android-xr/.kotlin/
+android-xr/.cxx/
+android-xr/build/
+android-xr/*/build/
+android-xr/captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.jks
+*.keystore
+
+# IDEs & Editors
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

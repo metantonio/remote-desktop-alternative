@@ -32,6 +32,10 @@ class DeskServer:
         self.max_failed_attempts = max(1, int(getattr(cfg, "max_failed_attempts", 10)))
         self._initialized_conns = set()
         self._authenticated_conns = set()
+        self._multi_monitor_conns: set[str] = set()
+        self._client_monitor_filters: dict[str, list[int]] = {}
+        self._monitors_cache: list[dict] = []
+        self._last_frame_sizes: dict[int, tuple[int, int]] = {}
         self._client_names: dict[str, str] = {}
         self._failed_attempts: dict[str, int] = {}
         self._blocked_ips: dict[str, dict] = {}
@@ -62,6 +66,21 @@ class DeskServer:
                 pass
             await self.ws.stop()
 
+    def _get_monitors(self) -> list[dict]:
+        if hasattr(self.capture, "list_monitors"):
+            try:
+                self._monitors_cache = self.capture.list_monitors()
+                return self._monitors_cache
+            except Exception:
+                pass
+        w = self.screen_w or 1920
+        h = self.screen_h or 1080
+        self._monitors_cache = [{
+            "id": 0, "name": "Display 1", "left": 0, "top": 0,
+            "width": w, "height": h, "primary": True,
+        }]
+        return self._monitors_cache
+
     async def _capture_loop(self):
         interval = 1.0 / max(1.0, float(self.cfg.fps))
         while self._running:
@@ -75,25 +94,88 @@ class DeskServer:
                 continue
 
             t0 = asyncio.get_running_loop().time()
-            try:
-                w, h, img = await asyncio.to_thread(self.capture.grab)
-            except Exception as ex:
-                log.warning("Capture failed (check screen recording permissions): %s", ex)
-                await asyncio.sleep(2.0)
-                continue
-
-            self.screen_w, self.screen_h = w, h
             active_names = set(self.ws.clients.keys())
             self._initialized_conns &= active_names
             self._authenticated_conns &= active_names
+            self._multi_monitor_conns &= active_names
 
-            for conn in active_clients:
-                flags = 0
-                if conn.name not in self._initialized_conns:
-                    self._initialized_conns.add(conn.name)
-                    flags |= protocol.FLAG_FIRST
-                    await conn.push_frame(protocol.enc_screen(w, h))
-                await conn.push_frame(protocol.enc_frame(w, h, protocol.CODEC_JPEG, img, flags))
+            legacy_clients = [c for c in active_clients if c.name not in self._multi_monitor_conns]
+            mm_clients = [c for c in active_clients if c.name in self._multi_monitor_conns]
+
+            # 1. Multi-monitor streaming (for Android XR & multi-panel clients)
+            if mm_clients and hasattr(self.capture, "grab_all"):
+                needed_ids: set[int] = set()
+                all_mons = self._get_monitors()
+                all_ids = [m["id"] for m in all_mons]
+                for c in mm_clients:
+                    filt = self._client_monitor_filters.get(c.name)
+                    if filt:
+                        needed_ids.update(mid for mid in filt if mid in all_ids)
+                    else:
+                        needed_ids.update(all_ids)
+                if not needed_ids:
+                    needed_ids.add(0)
+
+                try:
+                    mon_frames = await asyncio.to_thread(
+                        self.capture.grab_all, sorted(needed_ids)
+                    )
+                except Exception as ex:
+                    log.warning("Multi-monitor capture failed: %s", ex)
+                    await asyncio.sleep(2.0)
+                    continue
+
+                frame_map = {mid: (w, h, img) for mid, w, h, img in mon_frames}
+                for mid, (w, h, _img) in frame_map.items():
+                    self._last_frame_sizes[mid] = (w, h)
+                if 0 in frame_map:
+                    self.screen_w, self.screen_h = frame_map[0][0], frame_map[0][1]
+
+                for conn in mm_clients:
+                    flags = 0
+                    if conn.name not in self._initialized_conns:
+                        self._initialized_conns.add(conn.name)
+                        flags |= protocol.FLAG_FIRST
+                        await conn.push_frame(protocol.enc_monitors(all_mons))
+                    filt = self._client_monitor_filters.get(conn.name)
+                    send_ids = filt if filt else sorted(frame_map.keys())
+                    for mid in send_ids:
+                        if mid in frame_map:
+                            w, h, img = frame_map[mid]
+                            await conn.push_frame(
+                                protocol.enc_frame_mon(mid, w, h, protocol.CODEC_JPEG, img, flags)
+                            )
+
+                # If there are also legacy clients, reuse monitor 0 frame without re-capturing
+                if legacy_clients and 0 in frame_map:
+                    w, h, img = frame_map[0]
+                    for conn in legacy_clients:
+                        flags = 0
+                        if conn.name not in self._initialized_conns:
+                            self._initialized_conns.add(conn.name)
+                            flags |= protocol.FLAG_FIRST
+                            await conn.push_frame(protocol.enc_screen(w, h))
+                        await conn.push_frame(protocol.enc_frame(w, h, protocol.CODEC_JPEG, img, flags))
+            else:
+                # 2. Legacy single-monitor capture path
+                try:
+                    w, h, img = await asyncio.to_thread(self.capture.grab)
+                except Exception as ex:
+                    log.warning("Capture failed (check screen recording permissions): %s", ex)
+                    await asyncio.sleep(2.0)
+                    continue
+
+                self.screen_w, self.screen_h = w, h
+                self._last_frame_sizes[0] = (w, h)
+
+                for conn in active_clients:
+                    flags = 0
+                    if conn.name not in self._initialized_conns:
+                        self._initialized_conns.add(conn.name)
+                        flags |= protocol.FLAG_FIRST
+                        await conn.push_frame(protocol.enc_screen(w, h))
+                    await conn.push_frame(protocol.enc_frame(w, h, protocol.CODEC_JPEG, img, flags))
+
             elapsed = asyncio.get_running_loop().time() - t0
             await asyncio.sleep(max(0.001, interval - elapsed))
 
@@ -216,13 +298,25 @@ class DeskServer:
                 label = str(data.get("name", "")).strip()
                 if label:
                     self._client_names[conn.name] = label
+                if data.get("multi_monitor"):
+                    self._multi_monitor_conns.add(conn.name)
+                    req_mons = data.get("monitors")
+                    if isinstance(req_mons, list) and all(isinstance(x, int) for x in req_mons):
+                        self._client_monitor_filters[conn.name] = req_mons
+                    else:
+                        self._client_monitor_filters.pop(conn.name, None)
+
+            mons = self._get_monitors()
             target = [conn] if conn else list(self.ws.clients.values())
             for c in target:
                 await c.push_frame(protocol.enc_hello(
                     role="server", auth="ok", name=self.cfg.name,
                     screen_w=self.screen_w, screen_h=self.screen_h,
-                    fps=self.cfg.fps, quality=self.cfg.quality))
-                if self.screen_w > 0 and self.screen_h > 0:
+                    fps=self.cfg.fps, quality=self.cfg.quality,
+                    multi_monitor=True, monitors=mons))
+                if c.name in self._multi_monitor_conns:
+                    await c.push_frame(protocol.enc_monitors(mons))
+                elif self.screen_w > 0 and self.screen_h > 0:
                     await c.push_frame(protocol.enc_screen(self.screen_w, self.screen_h))
             return
 
@@ -239,6 +333,10 @@ class DeskServer:
         elif kind == "move":
             x, y = data
             await asyncio.to_thread(self.injector.move, x, y)
+        elif kind == "move_mon":
+            mon_id, x, y = data
+            vx, vy = self._map_monitor_coords(mon_id, x, y)
+            await asyncio.to_thread(self.injector.move, vx, vy)
         elif kind == "down":
             await asyncio.to_thread(self.injector.down, data)
         elif kind == "up":
@@ -250,6 +348,20 @@ class DeskServer:
             await asyncio.to_thread(self.injector.text, data)
         else:
             pass
+
+    def _map_monitor_coords(self, mon_id: int, x: int, y: int) -> tuple[int, int]:
+        """Translate monitor-local coordinates (from captured frame) into virtual desktop coords."""
+        mons = self._monitors_cache or self._get_monitors()
+        mon = next((m for m in mons if m["id"] == mon_id), None)
+        if not mon:
+            return x, y
+        fw, fh = self._last_frame_sizes.get(mon_id, (mon["width"], mon["height"]))
+        if fw > 0 and fh > 0 and (fw != mon["width"] or fh != mon["height"]):
+            sx = int(x * mon["width"] / fw)
+            sy = int(y * mon["height"] / fh)
+        else:
+            sx, sy = x, y
+        return int(mon["left"]) + sx, int(mon["top"]) + sy
 
     def get_connected_clients(self) -> list[dict]:
         """Return a snapshot of currently connected clients for UI display."""

@@ -59,6 +59,9 @@ PING = 0x0A
 PONG = 0x0B
 STOP = 0x0C
 LOG = 0x0D
+MONITORS = 0x0E   # JSON list of available monitors
+FRAME_MON = 0x0F  # Multi-monitor video frame (monitor_id + w + h + codec + flags + image)
+MOVE_MON = 0x10   # Mouse move scoped to a specific monitor (monitor_id + x + y)
 
 # ---- Codec (u8) for FRAME --------------------------------------------------
 CODEC_JPEG = 0
@@ -83,6 +86,7 @@ FRAME_NAMES = {
     HELO: "HELO", SCREEN: "SCREEN", FRAME: "FRAME", CURSOR: "CURSOR",
     MOVE: "MOVE", DOWN: "DOWN", UP: "UP", KEY: "KEY", TEXT: "TEXT",
     PING: "PING", PONG: "PONG", STOP: "STOP", LOG: "LOG",
+    MONITORS: "MONITORS", FRAME_MON: "FRAME_MON", MOVE_MON: "MOVE_MON",
 }
 
 
@@ -243,6 +247,41 @@ def enc_stop() -> bytes:
     return make_frame(STOP, b"")
 
 
+def enc_monitors(monitors: list[dict]) -> bytes:
+    return make_frame(MONITORS, json.dumps(monitors).encode("utf-8"))
+
+
+def dec_monitors(payload: bytes) -> list[dict]:
+    data = json.loads(payload.decode("utf-8"))
+    if not isinstance(data, list):
+        raise FrameError("monitors payload must be a list")
+    return data
+
+
+def enc_frame_mon(monitor_id: int, width: int, height: int, codec: int,
+                  image: bytes, flags: int = 0) -> bytes:
+    body = struct.pack(
+        "<H II BB", monitor_id & 0xFFFF, width, height, codec & 0xFF, flags & 0xFF
+    )
+    return make_frame(FRAME_MON, body + image)
+
+
+def dec_frame_mon(payload: bytes):
+    if len(payload) < 12:
+        raise FrameError("frame_mon too short: %r" % payload[:20])
+    monitor_id, w, h, codec, flags = struct.unpack("<H II BB", payload[:12])
+    return monitor_id, w, h, codec, flags, payload[12:]
+
+
+def enc_move_mon(monitor_id: int, x: int, y: int) -> bytes:
+    return make_frame(MOVE_MON, struct.pack("<H II", monitor_id & 0xFFFF, int(x), int(y)))
+
+
+def dec_move_mon(payload: bytes):
+    monitor_id, x, y = struct.unpack("<H II", payload)
+    return monitor_id, x, y
+
+
 # ---------------------------------------------------------------------------
 # High-level dispatcher (server / client both use this)
 # ---------------------------------------------------------------------------
@@ -275,4 +314,10 @@ def decode_frame(ftype: int, payload: bytes):
         return ("stop", None)
     if ftype == LOG:
         return ("log", dec_log(payload))
+    if ftype == MONITORS:
+        return ("monitors", dec_monitors(payload))
+    if ftype == FRAME_MON:
+        return ("frame_mon", dec_frame_mon(payload))
+    if ftype == MOVE_MON:
+        return ("move_mon", dec_move_mon(payload))
     raise FrameError("unknown frame type 0x%02x" % ftype)
